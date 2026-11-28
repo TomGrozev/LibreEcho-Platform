@@ -3086,6 +3086,62 @@ static void scen_media(const char *base)
           "media: stereo board channel config was not selected");
 }
 
+/* Scenario: an isolated cue that is not a whole number of periods.  The
+ * producer's sub-period remainder must be padded, rendered and written
+ * before the session's DAC mute; it used to be discarded at teardown, which
+ * cut the end of every short cue. */
+static void scen_media_tail(const char *base)
+{
+    char root[600];
+    pid_t pid;
+    int ev, ctl, i;
+    int16_t pattern[PERIOD_SIZE * LE_AUDIO_SINK_OUTPUT_CHANNELS];
+    const size_t tail_frames = 1000u;   /* < PERIOD_SIZE / 2 */
+    int full, tail, mute;
+    uint32_t k;
+
+    make_root(base, "mediatail", root, sizeof(root));
+    for (i = 0; i < (int)(PERIOD_SIZE * LE_AUDIO_SINK_OUTPUT_CHANNELS); ++i) {
+        unsigned int frame =
+            (unsigned int)i / LE_AUDIO_SINK_OUTPUT_CHANNELS;
+        double phase = 2.0 * 3.14159265358979323846 * 500.0 *
+            (double)frame / 48000.0;
+
+        pattern[i] = (int16_t)lround(-12000.0 * sin(phase));
+    }
+    if (spawn(root, SCEN_MEDIA, &pid, &ev, &ctl) != 0) {
+        check(0, "mediatail: spawn failed");
+        return;
+    }
+    check(write_fifo_period(root, "media.pcm", pattern, PERIOD_SIZE) == 0 &&
+          write_fifo_period(root, "media.pcm", pattern, tail_frames) == 0,
+          "mediatail: media.pcm writes failed");
+    check(wait_event(ev, 'C', 8000) == 0,
+          "mediatail: PCM was not closed after the short cue");
+    (void)finish_child(pid, ev, ctl);
+    check(load_log(root) == 0, "mediatail: engine log missing");
+    check(count_tag(T_PCM_OPEN) == 1 && count_tag(T_PCM_CLOSE) == 1,
+          "mediatail: PCM did not open/close once");
+    full = index_tag(T_PCM_WRITE, 0);
+    tail = index_tag(T_PCM_WRITE, 1);
+    check(full >= 0, "mediatail: the whole period was not written");
+    check(tail > full,
+          "mediatail: the sub-period remainder was discarded, not written");
+    if (tail > full)
+        check((g_log.ev[tail].c & 0xffffu) > 0u,
+              "mediatail: the padded tail period carries no programme");
+    /* The remainder is written before the session mutes the DAC. */
+    mute = -1;
+    for (k = (uint32_t)(full > 0 ? full : 0); k < g_log.count; ++k)
+        if (g_log.ev[k].tag == T_MIX_ENUM && g_log.ev[k].a == C_MUTE &&
+            g_log.ev[k].b == 1u) {
+            mute = (int)k;
+            break;
+        }
+    check(mute > tail && tail > full,
+          "mediatail: the DAC was muted before the cue's tail was written");
+}
+
 /* Scenario 9: the PCM cannot be opened at all.  The loop must attempt the
  * open, never credit it as a usable stream, tear the amplifier down in the
  * mute-before-amp-off order, and not spin retrying the failed open. */
@@ -3767,6 +3823,7 @@ static const struct loop_scenario g_loop_scenarios[] = {
     { "stop", scen_stop },
     { "media", scen_media },
     { "sendspinmedia", scen_sendspin_media },
+    { "mediatail", scen_media_tail },
     { "pcmfail", scen_pcmfail },
     { "notiming", scen_notiming },
     { "notiminglegacy", scen_notiming_legacy },
