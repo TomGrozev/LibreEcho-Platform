@@ -23,6 +23,15 @@ from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
 
+# The reconciler's topology and failure-copy tests live in their own module.
+# Import them here so the CI suite, which names this module, runs them too.
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+from test_reconcile_topology_failure import (  # noqa: E402,F401
+    PreserveFailureLogsTests,
+    TopologyFailureTests,
+)
+
 
 def pipeline_text(name: str) -> str:
     pipeline_root = os.environ.get("LIBREECHO_PIPELINE_ROOT")

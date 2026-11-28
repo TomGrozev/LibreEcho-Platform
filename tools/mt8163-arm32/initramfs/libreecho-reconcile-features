@@ -19,6 +19,11 @@ PROC_NET_UNIX=${FEATURE_RECONCILE_PROC_NET_UNIX:-/proc/net/unix}
 PROC_ROOT=${FEATURE_RECONCILE_PROC_ROOT:-/proc}
 MOUNTINFO_FILE=${FEATURE_RECONCILE_MOUNTINFO:-/proc/self/mountinfo}
 LOG_FILE=${FEATURE_RECONCILE_LOG_FILE:-/tmp/init.log}
+# preserve_failure_logs: the copies kept under $DATA_ROOT/libreecho/logs and
+# where the per-service start and daemon logs live.
+FAILURE_COPY_KEEP=${FEATURE_RECONCILE_FAILURE_COPY_KEEP:-4}
+FAILURE_COPY_TMP_ROOT=${FEATURE_RECONCILE_TMP_ROOT:-/tmp}
+FAILURE_COPY_VAR_LOG_ROOT=${FEATURE_RECONCILE_VAR_LOG_ROOT:-/var/log}
 KMSG=${FEATURE_RECONCILE_KMSG:-/dev/kmsg}
 CONSOLE=${FEATURE_RECONCILE_CONSOLE:-/dev/console}
 LOCK=$RUN_ROOT/libreecho/reconcile-features.lock
@@ -263,24 +268,36 @@ start_daemon_service()
 
 preserve_failure_logs()
 {
-    # A candidate boot that misses the OTA confirm gate is rolled back, and
-    # /tmp with the first-boot service logs goes with it. Keep the evidence on
-    # /data so the next attempt can be diagnosed.
+    # Copy a failed start's evidence (init, reconcile and daemon log tails) to
+    # /data, where it outlives a /tmp that fills or a service that rewrites its
+    # log on restart.  libreecho-data-cleanup clears libreecho/logs at the
+    # start of every boot, so a copy is readable until the next boot.
+    #
+    # Bounded: each section is a tail (at most 28 KiB per copy), one copy per
+    # service and boot, and at most FAILURE_COPY_KEEP copies.  The device has
+    # no RTC, so mtime cannot order copies from different boots: make room
+    # before writing, so the copy this boot writes is never the one deleted.
     service=$1
-    log_dir=${DATA_ROOT:-/data}/libreecho/logs
+    log_dir=$DATA_ROOT/libreecho/logs
     $BB mkdir -p "$log_dir" 2>/dev/null || return 0
     boot=$($BB cat /proc/sys/kernel/random/boot_id 2>/dev/null | $BB cut -c 1-8)
     [ -n "$boot" ] || boot=unknown
     dest=$log_dir/libreecho-$service-start-$boot.log
+    $BB ls -1dt "$log_dir"/libreecho-*-start-*.log 2>/dev/null |
+        $BB grep -vxF "$dest" |
+        $BB tail -n "+$FAILURE_COPY_KEEP" |
+        while read -r stale; do $BB rm -f "$stale" 2>/dev/null || true; done
+    tmp=$dest.tmp
     {
         printf 'service=%s\nboot_id=%s\n' "$service" "$boot"
-        printf '### init log\n'
-        $BB cat /tmp/init.log 2>/dev/null
-        printf '### reconcile log\n'
-        $BB cat /tmp/libreecho-"$service".reconcile.log 2>/dev/null
-        printf '### daemon log\n'
-        $BB cat /var/log/libreecho-"$service".log 2>/dev/null
-    } >"$dest" 2>/dev/null || return 0
+        printf '### init log (last 16 KiB)\n'
+        $BB tail -c 16384 "$LOG_FILE" 2>/dev/null
+        printf '### reconcile log (last 4 KiB)\n'
+        $BB tail -c 4096 "$FAILURE_COPY_TMP_ROOT/libreecho-$service.reconcile.log" 2>/dev/null
+        printf '### daemon log (last 8 KiB)\n'
+        $BB tail -c 8192 "$FAILURE_COPY_VAR_LOG_ROOT/libreecho-$service.log" 2>/dev/null
+    } >"$tmp" 2>/dev/null || { $BB rm -f "$tmp"; return 0; }
+    $BB mv "$tmp" "$dest" 2>/dev/null || { $BB rm -f "$tmp"; return 0; }
     log "feature-reconcile-failure-log-saved:$service:$dest"
     return 0
 }
