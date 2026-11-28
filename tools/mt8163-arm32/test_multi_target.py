@@ -536,7 +536,10 @@ class RadarTreeDiffTests(unittest.TestCase):
     # bytes are pinned to that exact reviewed commit instead of ESPHome's.
     # Re-reviewed again for 0.14.6 (Platform #322): Home Assistant voice mode
     # keeps ttsd, so reminders and the announce action can speak.
-    PINNED_COMMIT = {'usr/local/sbin/libreecho-reconcile-features': 'd71439068144a110d518ff2f0f8d2dfe7a8234a0'}
+    # Re-reviewed for 0.15.0 and 0.14.7 (Lidar port #394): a failed voice topology no
+    # longer stops the persisted features, and start-failure copies on /data
+    # are capped.
+    PINNED_COMMIT = {'usr/local/sbin/libreecho-reconcile-features': '7412f21124521dc0487dbc7bcd0bfa5e04182b56'}
 
     @staticmethod
     def tree(stage):
