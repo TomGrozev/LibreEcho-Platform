@@ -912,19 +912,42 @@ if $BB grep -q ' /sys/kernel/config ' /proc/mounts 2>/dev/null; then
                 # sys.usb.ffs.ready; do the same from a detached poller so the
                 # only recovery transport does not depend on the next reboot.
                 # The rebind needs adbd alive with both FunctionFS endpoints
-                # present, exactly the devlog.sh REBIND condition.
+                # present.  The poller is bounded: once a second only while the
+                # boot-time transport settles (60 polls), then every 15 s; it
+                # never binds while the owner has switched the port to host,
+                # and it gives up after three consecutive failed binds so a
+                # refusing UDC cannot flood the UART record.
                 (
+                    udc_polls=0
+                    udc_failures=0
                     while $BB kill -0 "$adbd_pid" 2>/dev/null; do
-                        if [ -z "$($BB cat "$G/UDC" 2>/dev/null)" ] &&
+                        udc_host=0
+                        for udc_role in /sys/class/usb_role/*/role; do
+                            [ -r "$udc_role" ] || continue
+                            [ "$($BB cat "$udc_role" 2>/dev/null)" = host ] && udc_host=1
+                        done
+                        if [ "$udc_host" -eq 0 ] &&
+                           [ -z "$($BB cat "$G/UDC" 2>/dev/null)" ] &&
                            [ -e /dev/usb-ffs/adb/ep1 ] &&
                            [ -e /dev/usb-ffs/adb/ep2 ]; then
                             if echo "$udc" > "$G/UDC" 2>/dev/null; then
+                                udc_failures=0
                                 log "udc-rebound:$udc"
                             else
-                                log "udc-rebind-failed:$udc"
+                                udc_failures=$((udc_failures + 1))
+                                log "udc-rebind-failed:$udc:$udc_failures"
+                                if [ "$udc_failures" -ge 3 ]; then
+                                    log udc-rebind-gave-up
+                                    break
+                                fi
                             fi
                         fi
-                        $BB sleep 1
+                        if [ "$udc_polls" -lt 60 ]; then
+                            udc_polls=$((udc_polls + 1))
+                            $BB sleep 1
+                        else
+                            $BB sleep 15
+                        fi
                     done
                     log udc-rebind-supervisor-exit
                 ) &

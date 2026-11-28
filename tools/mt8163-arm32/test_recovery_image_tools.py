@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import stat
@@ -3276,9 +3277,92 @@ start_feature_service_if_enabled
         self.assertIn('echo "$udc" > "$G/UDC"', block)
         self.assertIn('[ -e /dev/usb-ffs/adb/ep1 ]', block)
         self.assertIn('[ -e /dev/usb-ffs/adb/ep2 ]', block)
-        self.assertIn('$BB sleep 1', block)
-        self.assertIn('log "udc-rebound:$udc"', block)
-        self.assertIn('log "udc-rebind-failed:$udc"', block)
+
+    def run_udc_rebind_poller(self, *, polls: int, role: str = "device",
+                              udc_refuses: bool = False) -> tuple[str, list[str], str]:
+        """Run the init's detached UDC poller body for `polls` adbd liveness checks.
+
+        BB is a stub: `kill -0` reports adbd alive `polls` times, `sleep`
+        records its interval instead of sleeping.  FunctionFS and the USB role
+        class are rewritten to a scratch tree.
+        """
+        source = (TOOLS_DIR / "initramfs/libreecho-init").read_text()
+        supervisor = source.index('while $BB kill -0 "$adbd_pid"',
+                                  source.index("no_disconnect should keep"))
+        opener = source.rindex("(\n", 0, supervisor)
+        body = source[opener + 2:source.index("\n                ) &", opener)]
+        busybox = shutil.which("busybox") or "/bin/busybox"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ffs = root / "ffs"
+            ffs.mkdir()
+            (ffs / "ep1").write_text("")
+            (ffs / "ep2").write_text("")
+            role_dir = root / "usb_role" / "musb-role"
+            role_dir.mkdir(parents=True)
+            (role_dir / "role").write_text(role + "\n")
+            gadget = root / "gadget"
+            gadget.mkdir()
+            if udc_refuses:
+                (gadget / "UDC").mkdir()
+            else:
+                (gadget / "UDC").write_text("\n")
+            (root / "alive").write_text(f"{polls}\n")
+            stub = root / "bb"
+            stub.write_text(
+                "#!" + busybox + " sh\n"
+                f"state={shlex.quote(str(root))}\n"
+                'case "$1" in\n'
+                '  sleep) printf "%s\\n" "$2" >> "$state/sleeps"; exit 0 ;;\n'
+                '  kill) n=$(' + busybox + ' cat "$state/alive"); [ "$n" -gt 0 ] || exit 1\n'
+                '        echo $((n - 1)) > "$state/alive"; exit 0 ;;\n'
+                'esac\n'
+                'exec ' + busybox + ' "$@"\n'
+            )
+            stub.chmod(0o755)
+            body = body.replace("/dev/usb-ffs/adb", str(ffs))
+            body = body.replace("/sys/class/usb_role", str(root / "usb_role"))
+            script = (
+                f"BB={shlex.quote(str(stub))}\n"
+                f"G={shlex.quote(str(gadget))}\n"
+                "udc=musb-hdrc.0.auto\n"
+                "adbd_pid=4242\n"
+                f"log() {{ printf '%s\\n' \"$*\" >> {shlex.quote(str(root / 'log'))}; }}\n"
+                + body + "\n"
+            )
+            result = subprocess.run([busybox, "sh", "-c", script], text=True,
+                                    capture_output=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            log = (root / "log").read_text() if (root / "log").exists() else ""
+            sleeps = ((root / "sleeps").read_text().split()
+                      if (root / "sleeps").exists() else [])
+            bound = "" if udc_refuses else (gadget / "UDC").read_text()
+            return log, sleeps, bound
+
+    def test_udc_rebind_poller_is_bounded_and_rebinds_once(self) -> None:
+        log, sleeps, bound = self.run_udc_rebind_poller(polls=70)
+        self.assertEqual(bound.strip(), "musb-hdrc.0.auto")
+        self.assertEqual(log.splitlines(),
+                         ["udc-rebound:musb-hdrc.0.auto", "udc-rebind-supervisor-exit"])
+        # One-second polls only while the boot transport settles, then 15 s:
+        # it never polls every second for adbd's lifetime.
+        self.assertEqual(sleeps, ["1"] * 60 + ["15"] * 10)
+
+    def test_udc_rebind_poller_leaves_a_host_role_alone(self) -> None:
+        log, sleeps, bound = self.run_udc_rebind_poller(polls=5, role="host")
+        self.assertEqual(bound.strip(), "")
+        self.assertEqual(log.splitlines(), ["udc-rebind-supervisor-exit"])
+
+    def test_udc_rebind_poller_gives_up_on_a_refusing_udc(self) -> None:
+        log, sleeps, _ = self.run_udc_rebind_poller(polls=200, udc_refuses=True)
+        self.assertEqual(log.splitlines(), [
+            "udc-rebind-failed:musb-hdrc.0.auto:1",
+            "udc-rebind-failed:musb-hdrc.0.auto:2",
+            "udc-rebind-failed:musb-hdrc.0.auto:3",
+            "udc-rebind-gave-up",
+            "udc-rebind-supervisor-exit",
+        ])
+        self.assertEqual(sleeps, ["1", "1"])
 
     def test_production_pipeline_requires_full_mt8163_hardware_closure(self) -> None:
         """Regression: a generic FunctionFS kernel must not pass as MT8163-ready."""
