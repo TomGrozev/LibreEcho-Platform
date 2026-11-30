@@ -106,7 +106,9 @@ remove_path() {
 }
 
 # These are known development/evidence locations.  They are not user data and
-# are intentionally not made part of the production contract.
+# are intentionally not made part of the production contract.  libreecho/logs
+# is not here: the reconciler preserves failure logs there (capped per service
+# per boot and to four copies), and they are the evidence a rollback needs.
 for path in \
     "$DATA_ROOT/local" \
     "$DATA_ROOT/tts-stage" \
@@ -118,7 +120,6 @@ for path in \
     "$DATA_ROOT/test" \
     "$DATA_ROOT/testing" \
     "$DATA_ROOT/android" \
-    "$DATA_ROOT/libreecho/logs" \
     "$DATA_ROOT/libreecho/evidence" \
     "$DATA_ROOT/libreecho/captures" \
     "$DATA_ROOT/libreecho/audio-captures" \
@@ -274,7 +275,7 @@ if [ -L "$LOCAL_ROOT" ] || { [ -e "$LOCAL_ROOT" ] && [ ! -d "$LOCAL_ROOT" ]; }; 
 fi
 CHECK_SKIP=$LOCAL_ROOT
 check_children "$DATA_ROOT/libreecho" config secrets features update data-manifest.json \
-    generations incoming local
+    generations incoming local logs
 CHECK_SKIP=
 for v3_directory in "$DATA_ROOT/libreecho/generations" "$DATA_ROOT/libreecho/incoming"; do
     if [ -e "$v3_directory" ] || [ -L "$v3_directory" ]; then
