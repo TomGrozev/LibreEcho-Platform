@@ -159,5 +159,219 @@ class LidarV3AcceptanceTests(unittest.TestCase):
             self.assertIn('manifest-soc', result.stderr)
 
 
+IMPORTER = SHARED / 'initramfs/libreecho-vendor-import'
+VENDOR_ASSETS = HERE / 'initramfs/vendor-assets'
+PRODUCT_SPEC = VENDOR_ASSETS / 'lidar-mt7668-stock-v1.tsv'
+PRODUCT_BUNDLE = 'lidar-mt7668-stock-v1'
+PER_UNIT_FIXTURE_SIZES = {
+    'EEPROM_MT7668.bin': 1024,
+    'TxPwrLimit_MT76x8.dat': 64,
+    'wifi.cfg': 32,
+}
+
+
+def shipped_vendor_rows() -> list[tuple[str, str, str, str]]:
+    rows = []
+    for line in PRODUCT_SPEC.read_text().splitlines():
+        digest, size, source, name = line.split('|')
+        rows.append((digest, size, source, name))
+    return rows
+
+
+def sized_fixture(size: int, seed: bytes) -> bytes:
+    return (seed * (size // len(seed) + 1))[:size]
+
+
+def per_unit_size_ok(cell: str) -> bool:
+    if '-' in cell:
+        low, high = cell.split('-', 1)
+        return (low.isdigit() and high.isdigit()
+                and int(low) >= 1 and int(low) <= int(high))
+    return cell.isdigit() and int(cell) >= 1
+
+
+def product_fixture(root: Path) -> tuple[Path, Path, dict[str, bytes]]:
+    """A product spec and import profile with synthetic payload bytes.
+
+    The shipped digest rows are replaced by the digests of the synthetic
+    payloads; per-unit size cells are copied verbatim so the size contract is
+    still the shipped one.
+    """
+    layout = root / 'system/vendor/firmware'
+    layout.mkdir(parents=True)
+    payloads: dict[str, bytes] = {}
+    rows = []
+    for digest, size, source, name in shipped_vendor_rows():
+        if digest == 'per-unit':
+            payload = sized_fixture(PER_UNIT_FIXTURE_SIZES[name],
+                                    f'per-unit-{name}\n'.encode())
+            rows.append(f'per-unit|{size}|{source}|{name}\n')
+        else:
+            payload = sized_fixture(int(size), f'pinned-{name}\n'.encode())
+            rows.append(f'{hashlib.sha256(payload).hexdigest()}|'
+                        f'{len(payload)}|{source}|{name}\n')
+        payloads[name] = payload
+    spec_dir = root / 'specs'
+    spec_dir.mkdir()
+    (spec_dir / (PRODUCT_BUNDLE + '.tsv')).write_text(''.join(rows))
+    (spec_dir / 'import-profile').write_bytes(builder.IMPORT_PROFILE_BYTES)
+    return layout, spec_dir, payloads
+
+
+def run_product_importer(
+    root: Path,
+    source: Path,
+    spec_dir: Path,
+    *,
+    force: bool = False,
+    firmware_seed: dict[str, bytes] | None = None,
+) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+    data = root / 'data'
+    config = data / 'libreecho/config'
+    firmware = root / 'runtime-firmware'
+    config.mkdir(parents=True, exist_ok=True)
+    firmware.mkdir(parents=True, exist_ok=True)
+    for name, payload in (firmware_seed or {}).items():
+        (firmware / name).write_bytes(payload)
+    if force:
+        marker = config / 'vendor-import-force-next-boot'
+        marker.write_text('force-unverified-owner-local-import-v1\n')
+        marker.chmod(0o600)
+    environment = {
+        **os.environ,
+        'LIBREECHO_VENDOR_TEST_MODE': '1',
+        'DATA_ROOT': str(data),
+        'LIBREECHO_VENDOR_SOURCE_ROOT': str(source),
+        'LIBREECHO_VENDOR_FIRMWARE_ROOT': str(firmware),
+        'LIBREECHO_VENDOR_SPEC_DIR': str(spec_dir),
+        'LIBREECHO_VENDOR_STAGE_PARENT': str(root / 'vendor-stage'),
+        'LIBREECHO_VENDOR_STATUS_PATH':
+            str(root / 'run/libreecho/vendor-import.status'),
+    }
+    result = subprocess.run(
+        ['/bin/sh', str(IMPORTER)],
+        env=environment,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+        timeout=15,
+    )
+    return (result, config / 'vendor-assets.tsv',
+            Path(environment['LIBREECHO_VENDOR_STATUS_PATH']))
+
+
+class ProductVendorImportTests(unittest.TestCase):
+    def test_pinned_product_set_imports_runtime_files_and_keeps_the_patch(self):
+        patch = b'image-owned-mt7668-patch\n'
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            layout, spec_dir, payloads = product_fixture(root)
+            for name, payload in payloads.items():
+                (layout / name).write_bytes(payload)
+            result, enrolled, status = run_product_importer(
+                root, root, spec_dir,
+                firmware_seed={'mt7668_patch_e2_hdr.bin': patch})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(
+                'VENDOR_IMPORT_PRODUCT_INSTALLED '
+                'verification=lidar-hash-pinned-ram-per-unit-calibration '
+                'source_layout=system/vendor/firmware\n', result.stdout)
+            self.assertEqual(status.read_text(),
+                             'state=imported\n'
+                             'verification=lidar-hash-pinned-ram-per-unit-calibration\n'
+                             'source_partition=system_a\n'
+                             'source_layout=system/vendor/firmware\n'
+                             'force_requested=0\nerror=none\n')
+            self.assertFalse(enrolled.exists())
+            runtime = root / 'runtime-firmware'
+            for name, payload in payloads.items():
+                target = runtime / name
+                self.assertEqual(target.read_bytes(), payload)
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+            self.assertEqual((runtime / 'mt7668_patch_e2_hdr.bin').read_bytes(),
+                             patch)
+            self.assertFalse((runtime / 'WIFI_RAM_CODE').exists())
+
+    def test_per_unit_calibration_is_replaced_on_every_boot(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            layout, spec_dir, payloads = product_fixture(root)
+            for name, payload in payloads.items():
+                (layout / name).write_bytes(payload)
+            first, _, _ = run_product_importer(
+                root, root, spec_dir)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            (layout / 'EEPROM_MT7668.bin').write_bytes(bytes([0x5a]) * 1024)
+            shutil.rmtree(root / 'runtime-firmware')
+            shutil.rmtree(root / 'run')
+            second, _, _ = run_product_importer(
+                root, root, spec_dir)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual(
+                (root / 'runtime-firmware/EEPROM_MT7668.bin').read_bytes(),
+                bytes([0x5a]) * 1024)
+
+    def test_force_marker_is_refused_for_a_per_unit_spec(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            layout, spec_dir, payloads = product_fixture(root)
+            for name, payload in payloads.items():
+                (layout / name).write_bytes(payload)
+            result, enrolled, status = run_product_importer(
+                root, root, spec_dir, force=True)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn('VENDOR_IMPORT_FORCE_PER_UNIT_UNSUPPORTED',
+                          result.stderr)
+            self.assertNotIn('VENDOR_IMPORT_PRODUCT_INSTALLED', result.stdout)
+            self.assertEqual(status.read_text(),
+                             'state=failed\nverification=none\n'
+                             'source_partition=system_a\nsource_layout=none\n'
+                             'force_requested=0\n'
+                             'error=VENDOR_IMPORT_FORCE_PER_UNIT_UNSUPPORTED\n')
+            self.assertFalse(enrolled.exists())
+            self.assertEqual(list((root / 'runtime-firmware').iterdir()), [])
+
+    def test_unpinned_product_set_is_a_hard_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            layout, spec_dir, payloads = product_fixture(root)
+            for name, payload in payloads.items():
+                (layout / name).write_bytes(payload)
+            (layout / 'WIFI_RAM_CODE_MT7668.bin').write_bytes(
+                b'not-the-pinned-ram-code')
+            result, enrolled, status = run_product_importer(
+                root, root, spec_dir)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn('VENDOR_IMPORT_PRODUCT_SET_INVALID', result.stderr)
+            self.assertNotIn('VENDOR_IMPORT_PRODUCT_INSTALLED', result.stdout)
+            self.assertIn('error=VENDOR_IMPORT_PRODUCT_SET_INVALID\n',
+                          status.read_text())
+            self.assertFalse(enrolled.exists())
+
+    def test_shipped_spec_is_selected_by_the_shipped_profile(self):
+        profile = dict(
+            line.split('=', 1)
+            for line in builder.IMPORT_PROFILE_BYTES.decode().splitlines())
+        self.assertEqual(profile['mode'], 'product-per-unit-v1')
+        self.assertEqual(profile['bundle_id'], PRODUCT_BUNDLE)
+        self.assertEqual(profile['status_state'], 'imported')
+        self.assertEqual(PRODUCT_SPEC.name, profile['bundle_id'] + '.tsv')
+        rows = shipped_vendor_rows()
+        self.assertEqual(
+            {name for _digest, _size, _source, name in rows},
+            set(PER_UNIT_FIXTURE_SIZES) | {
+                'WIFI_RAM_CODE_MT7668.bin',
+                'WIFI_RAM_CODE2_SDIO_MT7668.bin',
+            })
+        for digest, size, source, name in rows:
+            self.assertEqual(source.rsplit('/', 1)[-1], name)
+            if digest == 'per-unit':
+                self.assertTrue(per_unit_size_ok(size), (name, size))
+            else:
+                self.assertRegex(digest, r'^[0-9a-f]{64}$')
+                self.assertGreater(int(size), 0)
+
+
 if __name__ == '__main__':
     unittest.main()
