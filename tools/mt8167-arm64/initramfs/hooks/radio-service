@@ -1,0 +1,39 @@
+# Start the Lidar EFR32 radio service once the shared discovery responder is
+# up.  Only an image that stages the radio tool and otbr-agent also stages
+# /etc/init.d/libreecho-threadd.init; the entry decides from the persisted
+# radio setting whether to touch the chip, so a unit configured for zigbee or
+# none is left alone.  The border agent publishes through the shared responder,
+# so discovery must be up first.
+#
+# The shared init runs le_hook radio-service after start_shared_discovery_runtime.
+# Status 1 is reserved for "this image has no hook"; this hook returns 0.
+start_thread_border_router()
+{
+    case "$SERVICE_PROFILE" in
+        production) ;;
+        *)
+            log thread-service-skipped-diagnostic-profile
+            return 0
+            ;;
+    esac
+    if [ ! -x /etc/init.d/libreecho-threadd.init ]; then
+        log thread-service-unavailable
+        return 0
+    fi
+    if ! /etc/init.d/libreecho-mdnsd.init status >/dev/null 2>&1 ||
+            [ ! -S "$MDNS_RUNTIME_ROOT/run/dbus/system_bus_socket" ]; then
+        log thread-service-discovery-unavailable
+        pmsg_marker thread-skipped-discovery
+        return 0
+    fi
+    if /etc/init.d/libreecho-threadd.init start >/tmp/libreecho-threadd.init.log 2>&1; then
+        log thread-service-started
+        pmsg_marker thread-started
+    else
+        log thread-service-degraded
+        pmsg_marker thread-start-failed
+    fi
+    return 0
+}
+
+start_thread_border_router

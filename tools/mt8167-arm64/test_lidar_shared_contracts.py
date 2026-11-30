@@ -27,6 +27,7 @@ sys.path.append(str(SHARED / 'ota'))
 
 import libreecho_platform_targets as targets  # noqa: E402
 import build_recovery_image as builder  # noqa: E402
+import verify_recovery_image as verifier  # noqa: E402
 import test_ota_v3_manifest as grammar  # noqa: E402
 import test_ota_v3_integration as integration  # noqa: E402
 
@@ -127,9 +128,18 @@ class LidarParserTests(unittest.TestCase):
 
 
 class SharedHookTests(unittest.TestCase):
+    def test_builder_and_verifier_agree_on_the_hook_set(self):
+        self.assertEqual(set(builder.LIDAR_HOOK_NAMES),
+                         set(verifier.PRODUCT_HOOKS))
+        # The Wi-Fi service owns its repair hook; the shared init calls the
+        # rest, and the verifier checks that split in the staged bytes.
+        self.assertEqual(set(verifier.SHARED_INIT_HOOKS),
+                         set(builder.LIDAR_HOOK_NAMES) - {'wifi-profile-repair'})
+
     def test_shared_init_calls_every_product_hook(self):
         init = (SHARED / 'initramfs/libreecho-init').read_text()
-        for hook in ('wireless-activate', 'wireless-post-activate',
+        for hook in ('wireless-activate', 'wireless-post-activate', 'radio-health',
+                     'radio-devnodes', 'radio-service',
                      'vendor-import-ready'):
             self.assertIn(f'le_hook {hook}', init)
         # The product gate must come from the shipped hook, not a target-id
