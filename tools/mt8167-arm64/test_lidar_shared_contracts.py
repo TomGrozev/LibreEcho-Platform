@@ -204,6 +204,166 @@ class LidarV3AcceptanceTests(unittest.TestCase):
             self.assertIn('manifest-soc', result.stderr)
 
 
+class LidarBootctlStoreModeTests(unittest.TestCase):
+    """The compiled product bootctl maps the MT8167 stores and fails closed."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cc = shutil.which('cc')
+        if cls.cc is None:
+            raise unittest.SkipTest('cc is not available')
+        cls.work = tempfile.TemporaryDirectory()
+        cls.binary = Path(cls.work.name) / 'bootctl-partnames'
+        result = subprocess.run(
+            [cls.cc, '-Wall', '-Wextra', '-Werror', '-DLIBREECHO_TARGET_LIDAR',
+             '-o', str(cls.binary), str(SHARED / 'ota/test_bootctl_partnames.c')],
+            capture_output=True, text=True)
+        if result.returncode:
+            raise AssertionError(result.stderr)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.work.cleanup()
+
+    @staticmethod
+    def call(command):
+        return subprocess.run(command, capture_output=True, text=True)
+
+    def layout_status(self, records):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index, (name, size) in records.items():
+                directory = root / f'mmcblk0p{index}'
+                directory.mkdir()
+                (directory / 'size').write_text(str(size) + '\n')
+                (directory / 'uevent').write_text('DEVTYPE=partition\nPARTNAME=' + name + '\n')
+            result = self.call([str(self.binary), str(root), 'status'])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return dict(line.split('=', 1) for line in result.stdout.splitlines())
+
+    def lidar_records(self):
+        return {8: ('misc', 1024), 9: ('persist', 32768),
+                10: ('boot_a', 32768), 11: ('boot_b', 32768),
+                12: ('swdl', 65536), 16: ('userdata', 9647071)}
+
+    def test_lidar_layout_is_slotted_and_has_no_wrappers(self):
+        status = self.layout_status(self.lidar_records())
+        self.assertEqual(status['boot_layout'], 'lidar')
+        self.assertEqual(status['boot_store_mode'], 'slotted')
+        self.assertEqual(status['slot_a_image'], '/dev/mmcblk0p10')
+        self.assertEqual(status['slot_b_image'], '/dev/mmcblk0p11')
+        self.assertNotIn('backup_image', status)
+        self.assertEqual(status['wrapper_a'], '-')
+        self.assertEqual(status['wrapper_b'], '-')
+
+    def test_lidar_near_miss_geometry_is_rejected(self):
+        # misc is the MT8163 size, and p12 is absent or short: neither the
+        # MT8163 sets nor the Lidar set may match, so the probe fails closed.
+        for field, value in (('misc', 1023), ('swdl', 65535),
+                             ('swdl', 32768), ('userdata', 9647070),
+                             ('userdata', 2137088)):
+            with self.subTest(field=field, value=value):
+                records = self.lidar_records()
+                for index, (name, _) in list(records.items()):
+                    if name == field:
+                        records[index] = (name, value)
+                        break
+                else:
+                    self.fail(f'no {field} record')
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    for index, (name, size) in records.items():
+                        directory = root / f'mmcblk0p{index}'
+                        directory.mkdir()
+                        (directory / 'size').write_text(str(size) + '\n')
+                        (directory / 'uevent').write_text(
+                            'DEVTYPE=partition\nPARTNAME=' + name + '\n')
+                    result = self.call([str(self.binary), str(root), 'status'])
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertNotIn('boot_layout=lidar', result.stdout)
+
+    def test_lidar_missing_swdl_partition_is_rejected(self):
+        records = self.lidar_records()
+        del records[12]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index, (name, size) in records.items():
+                directory = root / f'mmcblk0p{index}'
+                directory.mkdir()
+                (directory / 'size').write_text(str(size) + '\n')
+                (directory / 'uevent').write_text('DEVTYPE=partition\nPARTNAME=' + name + '\n')
+            result = self.call([str(self.binary), str(root), 'status'])
+            self.assertNotEqual(result.returncode, 0)
+
+
+@unittest.skipUnless(BUSYBOX, 'busybox is required')
+class LidarInstallTests(integration.UpdaterFixture):
+    def test_lidar_install_and_confirm_use_slotted_stores(self):
+        """The Lidar identity installs to boot_b and confirms the same slot."""
+        (self.root / 'target').write_text(
+            'target_id=lidar\nrelease_slug=lidar\nhw_profile=lidar@1\n'
+            'soc=mt8167\nhardware=lidar\n')
+        self.text = grammar.manifest(board='lidar', soc='mt8167', slug='lidar').replace(
+            'boot_sha256=' + 'a' * 64, 'boot_sha256=' + hashlib.sha256(self.boot).hexdigest())
+        p, sig = self.signed(self.text)
+        directory = self.data / 'libreecho/generations/test-target'
+        directory.mkdir(parents=True)
+        (directory.parent / 'test-target.pin').write_text('test-target\n')
+        (directory / 'target.manifest').write_bytes(p.read_bytes())
+        (directory / 'target.manifest.sig').write_bytes(sig.read_bytes())
+        (directory / 'COMPLETE').write_text(hashlib.sha256(p.read_bytes()).hexdigest() + '\n')
+        for f in grammar.FEATURES:
+            feature = directory / 'features' / f
+            feature.mkdir(parents=True)
+            (feature / 'payload.squashfs').write_bytes(('payload:' + f).encode())
+            (feature / 'manifest.json').write_bytes(('manifest:' + f).encode())
+        (self.control_file('current')).write_text('prior\n')
+        (self.root / 'boot.img').write_bytes(self.boot)
+        package = self.root / 'package.tar'
+        with tarfile.open(package, 'w') as tar:
+            for path, name in ((p, 'manifest'), (sig, 'manifest.sig'), (self.root / 'boot.img', 'boot.img')):
+                tar.add(path, arcname=name)
+        boot_b = self.root / 'mmcblk0p11'
+        boot_b.write_bytes(b'old')
+        bootctl = self.root / 'bootctl'
+        bootctl.write_text('#!/bin/sh\ncase "$1" in status) echo selected_slot=a; echo inactive_slot=b; '
+                           'echo slot_a_success=1;; activate) echo "$2" > "$ACTIVATED";; esac\n')
+        bootctl.chmod(0o755)
+        script = self.script('install_package "$1"')
+        text = script.read_text().replace('BOOTCTL=/usr/local/sbin/libreecho-bootctl', 'BOOTCTL=' + str(bootctl))
+        text = text.replace('install_package "$1"',
+                            'target_device_for_slot() { target_device="' + str(boot_b) + '"; }\ninstall_package "$1"')
+        script.write_text(text)
+        env = dict(self.env, GENERATION_TOOL=str(SHARED / 'initramfs/libreecho-generation'),
+                   GENERATIONS=str(directory.parent), ROOT=str(self.update),
+                   ACTIVATED=str(self.root / 'activated'))
+        result = subprocess.run(['/bin/busybox', 'sh', str(script), str(package)], env=env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(boot_b.read_bytes(), self.boot)
+        self.assertIn('slot=b\n', self.control_file('pending').read_text())
+        self.assertEqual((self.root / 'activated').read_text(), 'b\n')
+
+        calls = self.root / 'calls'
+        helper = self.root / 'transaction'
+        helper.write_text('#!/bin/sh\necho "transaction:$1" >> "$CALLS"\n')
+        helper.chmod(0o755)
+        confirm_bootctl = self.root / 'confirm-bootctl'
+        confirm_bootctl.write_text('#!/bin/sh\necho "bootctl:$1:$2" >> "$CALLS"\n')
+        confirm_bootctl.chmod(0o755)
+        confirm = self.script('target_device_for_slot() { :; }\nconfirm_pending')
+        confirm.write_text(confirm.read_text().replace(
+            'FEATURE_TRANSACTION=/usr/local/sbin/libreecho-feature-transaction', 'FEATURE_TRANSACTION=' + str(helper)
+        ).replace('BOOTCTL=/usr/local/sbin/libreecho-bootctl', 'BOOTCTL=' + str(confirm_bootctl)))
+        result = subprocess.run(['/bin/busybox', 'sh', str(confirm)],
+                                env=dict(self.env, CALLS=str(calls)),
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('UPDATE_CONFIRMED slot=b', result.stdout)
+        self.assertEqual(calls.read_text().splitlines(),
+                         ['transaction:verify-running', 'bootctl:confirm:b', 'transaction:commit'])
+
+
 IMPORTER = SHARED / 'initramfs/libreecho-vendor-import'
 VENDOR_ASSETS = HERE / 'initramfs/vendor-assets'
 PRODUCT_SPEC = VENDOR_ASSETS / 'lidar-mt7668-stock-v1.tsv'
