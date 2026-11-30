@@ -91,6 +91,7 @@ OVERLAY_FILES = {
     "libreecho-config-migrate": 0o755,
     "libreecho-generation-transaction": 0o755,
     "ota-source.conf": 0o644,
+    "libreecho-wifi": 0o755,
     "regulatory.db": 0o644,
     "regulatory.db.p7s": 0o644,
 }
@@ -123,6 +124,7 @@ OVERLAY_TARGETS = {
     "libreecho-config-migrate": "usr/local/sbin/libreecho-config-migrate",
     "libreecho-generation-transaction": "usr/local/sbin/libreecho-generation-transaction",
     "ota-source.conf": "etc/libreecho/ota-source.conf",
+    "libreecho-wifi": "sbin/libreecho-wifi",
     "regulatory.db": "lib/firmware/regulatory.db",
     "regulatory.db.p7s": "lib/firmware/regulatory.db.p7s",
 }
