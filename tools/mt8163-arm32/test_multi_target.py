@@ -632,7 +632,10 @@ class RadarTreeDiffTests(unittest.TestCase):
                'usr/local/share/licenses/libreecho-core/mbedtls-3.6.4-NOTICE.txt',
                'usr/local/share/licenses/libreecho-core/mbedtls-3.6.7-NOTICE.txt',
                # Persistent local services supervisor (#170), new in the core initramfs.
-               'usr/local/sbin/libreecho-local'}
+               'usr/local/sbin/libreecho-local',
+               # The WLAN client calls a no-op product hook for profile repair,
+               # so every target's bytes change.
+               'sbin/libreecho-wifi'}
     # Separately reviewed ESPHome satellite change (Platform #212), pinned to
     # its exact reviewed bytes rather than widening the multi-target allowlist.
     ESPHOME_COMMIT = '37de1c11109453194ce6170f360450f887a615d4'

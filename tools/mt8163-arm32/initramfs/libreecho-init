@@ -62,6 +62,19 @@ PATH=/bin:/sbin:/system/bin
 export PATH
 umask 022
 
+# Product-specific behaviour enters the shared control plane only as a named
+# hook file in the image's hook directory.  A hook is sourced in this shell, so
+# it shares log(), BB and any state a later hook needs, and its status becomes
+# le_hook's status.  Status 1 means "this image has no such hook"; every call
+# site then runs the shared default, so hooks reserve 1 for that purpose.
+LE_HOOK_DIR=${LE_HOOK_DIR:-/usr/local/lib/libreecho/hooks}
+le_hook()
+{
+    le_hook_file=$LE_HOOK_DIR/$1
+    [ -f "$le_hook_file" ] || return 1
+    . "$le_hook_file"
+}
+
 # Service profile is immutable image policy, never userdata policy.  Missing or
 # invalid content falls back to the bounded diagnostic graph.
 SERVICE_PROFILE_VALUE=$($BB cat /etc/libreecho/service-profile 2>/dev/null)
@@ -1559,6 +1572,12 @@ start_wifi_network_sequence()
             log wifi-profile-record-failed
         fi
     fi
+    # A product may activate its own wireless stack instead of the shared WMT
+    # choreography.  The hook returns 1 when absent, 0 when it handled the
+    # activation, or another status to stop the worker with that status.
+    le_hook wireless-activate
+    activate_rc=$?
+    if [ "$activate_rc" -eq 1 ]; then
     # This is the proven manual choreography from session e8c21eb3bbae:
     # stock-compatible configure-only init, stale-launcher cleanup, exactly one
     # one-shot command responder, then one timed Wi-Fi function-on write.  Do
@@ -1611,6 +1630,9 @@ start_wifi_network_sequence()
     log "wifi-launcher-rc:$responder_rc"
     [ "$responder_rc" -eq 0 ] || { log wifi-launcher-failed; return 1; }
     [ "$wifi_on_rc" -eq 0 ] || { log wifi-function-on-failed; return "$wifi_on_rc"; }
+    elif [ "$activate_rc" -ne 0 ]; then
+        return "$activate_rc"
+    fi
     i=0
     while [ "$i" -lt 30 ] && [ ! -e /sys/class/net/wlan0 ]; do
         $BB sleep 1
@@ -1626,6 +1648,9 @@ start_wifi_network_sequence()
     else
         log wlan0-ready-record-failed
     fi
+    # A wireless activation hook may have released a function so wlan0 could
+    # appear; the matching post-activation hook resumes it now.
+    le_hook wireless-post-activate
     # Recovery boot: the driver is up and wlan0 exists for the AP probe and
     # hostapd, but the portal owns the radio, so never start the client
     # supplicant here (see recovery_owns_radio above).
