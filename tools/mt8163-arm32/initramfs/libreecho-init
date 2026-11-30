@@ -3587,7 +3587,14 @@ ota_health_confirm_worker()
         while [ "$attempt" -lt 6 ] && [ "$passed" -lt 3 ]; do
             attempt=$((attempt + 1))
             probe_ok=1
-            if ! $BB grep -q ' /data ' /proc/mounts 2>/dev/null; then
+            if ! load_image_target; then
+                # /etc/libreecho/target names a target this parser cannot map
+                # (the v0.2.30 identity break). A slot whose identity cannot be
+                # resolved must never become permanent, whatever the rest of
+                # the recovery plane reports.
+                last_check=target-identity
+                probe_ok=0
+            elif ! $BB grep -q ' /data ' /proc/mounts 2>/dev/null; then
                 last_check=data-mount
                 probe_ok=0
             elif [ "$adbd_tcp_configured" -eq 1 ] && ! adb_tcp_ready; then
