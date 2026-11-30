@@ -731,12 +731,16 @@ set_boot_hostname()
     serial=$($BB dd if=/proc/idme/serial bs=1 count=32 2>/dev/null |
         $BB tr -cd 'A-Za-z0-9')
     if [ "${#serial}" -lt 4 ]; then
+        # A kernel default such as (none) must never reach mDNS, so an
+        # unreadable serial still yields a stable, publishable name.
         log hostname-idme-serial-unavailable
-        return 1
+        hostname=libreecho
+        hostname_source=fallback
+    else
+        serial_prefix=${serial%????}
+        serial_suffix=${serial#"$serial_prefix"}
+        hostname="LibreEcho-$serial_suffix"
     fi
-    serial_prefix=${serial%????}
-    serial_suffix=${serial#"$serial_prefix"}
-    hostname="LibreEcho-$serial_suffix"
     fi
     if printf '%s\n' "$hostname" > /proc/sys/kernel/hostname 2>/dev/null; then
         log "hostname-set:$hostname:$hostname_source"
