@@ -68,12 +68,16 @@ class VendorImporterCompatTests(unittest.TestCase):
         *,
         spec_dir: Path = SHIPPED_SPEC_DIR,
         force: bool = False,
+        firmware_seed: dict[str, bytes] | None = None,
+        importer: Path = IMPORTER,
     ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
         data = root / "data"
         config = data / "libreecho/config"
         firmware = root / "runtime-firmware"
         config.mkdir(parents=True, exist_ok=True)
         firmware.mkdir(parents=True, exist_ok=True)
+        for name, payload in (firmware_seed or {}).items():
+            (firmware / name).write_bytes(payload)
         force_marker = config / "vendor-import-force-next-boot"
         if force:
             force_marker.write_text("force-unverified-owner-local-import-v1\n")
@@ -89,7 +93,7 @@ class VendorImporterCompatTests(unittest.TestCase):
             "LIBREECHO_VENDOR_STATUS_PATH": str(root / "run/libreecho/vendor-import.status"),
         }
         result = subprocess.run(
-            ["/bin/sh", str(IMPORTER)],
+            ["/bin/sh", str(importer)],
             env=environment,
             text=True,
             stdout=subprocess.PIPE,
