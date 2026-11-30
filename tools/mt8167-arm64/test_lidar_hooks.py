@@ -450,11 +450,14 @@ class HookStagingTests(unittest.TestCase):
         init = INIT.read_text()
         wifi = WIFI.read_text()
         for name in ("wireless-activate", "wireless-post-activate",
+                     "radio-health", "radio-devnodes", "radio-service",
                      "wifi-profile-repair"):
             self.assertIn(f"le_hook {name}", init + wifi)
         for text in (init, wifi):
             for token in ("lidar_radio", "LIDAR_SDIO_ROOT", "wifi-lidar-",
-                          "mt7668", "= lidar ]"):
+                          "mt7668", "= lidar ]", "lidar_node_worker",
+                          "start_thread_border_router", "thread-service",
+                          "ttyS2"):
                 self.assertNotIn(token, text)
 
 

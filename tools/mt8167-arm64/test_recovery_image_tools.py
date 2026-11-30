@@ -809,6 +809,82 @@ class LidarImageTests(unittest.TestCase):
                          {'sha256': builder.sha256(profile), 'size': len(profile)})
         self.assertTrue(manifest['audio']['enabled'])
 
+    def test_thread_runtime_requires_the_radio_tool_and_agent_together(self):
+        parser = argparse.ArgumentParser()
+        args = argparse.Namespace(target='lidar', lidar_efr32=Path('efr32'),
+                                  otbr_agent=None)
+        with self.assertRaises(SystemExit):
+            builder.validate_lidar_thread_inputs(parser, args)
+        args = argparse.Namespace(target='radar_puffin', lidar_efr32=Path('efr32'),
+                                  otbr_agent=Path('agent'))
+        with self.assertRaises(SystemExit):
+            builder.validate_lidar_thread_inputs(parser, args)
+        args = argparse.Namespace(target='lidar', lidar_efr32=Path('efr32'),
+                                  otbr_agent=Path('agent'))
+        self.assertTrue(builder.validate_lidar_thread_inputs(parser, args))
+
+    def test_thread_runtime_stages_only_on_lidar(self):
+        stage = self.directory / 'thread-stage'
+        stage.mkdir()
+        tool = self.directory / 'lidar-efr32'
+        tool.write_bytes(b'efr32 tool')
+        agent = self.directory / 'otbr-agent'
+        agent.write_bytes(b'otbr agent')
+        manifest: dict[str, object] = {}
+        with mock.patch.object(builder.shared, 'require_elf_contract',
+                               return_value={}):
+            builder.add_lidar_thread_runtime(stage, manifest, tool, agent)
+        init = stage / 'etc/init.d/libreecho-threadd.init'
+        self.assertEqual(init.read_bytes(),
+                         (HERE / 'thread' / 'libreecho-threadd').read_bytes())
+        self.assertEqual(stat.S_IMODE(init.stat().st_mode), 0o755)
+        for name, data in (('lidar-efr32', b'efr32 tool'),
+                           ('otbr-agent', b'otbr agent')):
+            member = stage / 'usr/local/sbin' / name
+            self.assertEqual(member.read_bytes(), data)
+            self.assertEqual(stat.S_IMODE(member.stat().st_mode), 0o755)
+            self.assertEqual(manifest['thread']['files'][name]['sha256'],
+                             builder.sha256(data))
+        self.assertTrue(manifest['thread']['enabled'])
+        self.assertEqual(manifest['thread']['activation'], 'thread-radio-only')
+        self.assertEqual(manifest['thread']['discovery'], 'shared-avahi-dbus')
+        self.assertEqual(manifest['thread']['start_order'],
+                         ['lidar-efr32', 'otbr-agent'])
+        # otbr-agent publishes through the platform responder, so the Thread
+        # payload carries no second Avahi/D-Bus owner of its own.
+        for relative in ('usr/local/sbin/dbus-daemon',
+                         'usr/local/sbin/avahi-daemon',
+                         'etc/dbus-1/system.conf',
+                         'etc/avahi/avahi-daemon.conf'):
+            self.assertFalse((stage / relative).exists())
+        self.assertFalse(any(path.suffix == '.gbl' for path in stage.rglob('*')))
+
+    def test_shared_overlay_never_stages_the_thread_runtime(self):
+        # Radar, Biscuit and Puffin share the sibling overlay and have no EFR32
+        # radio, so the Thread entry and its helpers stay out of that tree.
+        self.assertFalse((SIBLING_OVERLAY / 'libreecho-threadd').exists())
+        self.assertFalse(
+            (SIBLING_OVERLAY / 'etc/init.d/libreecho-threadd.init').exists())
+        self.assertFalse((SIBLING_OVERLAY / 'otbr-agent').exists())
+        self.assertFalse((SIBLING_OVERLAY / 'lidar-efr32').exists())
+
+    def test_thread_runtime_refuses_a_gbl_payload(self):
+        stage = self.directory / 'gbl-stage'
+        stage.mkdir()
+        gbl = self.directory / 'lidar-ot-rcp.gbl'
+        gbl.write_bytes(b'not an image payload')
+        tool = self.directory / 'tool'
+        tool.write_bytes(b'tool')
+        with self.assertRaises(builder.BuildError):
+            builder.add_lidar_thread_runtime(stage, {}, tool, gbl)
+        self.assertEqual(sorted(path.name for path in stage.rglob('*')
+                                if path.is_file()),
+                         ['libreecho-threadd.init'])
+
+    def test_verifier_requires_thread_records_when_enabled(self):
+        with self.assertRaises(verifier.VerifyError):
+            verifier.validate_thread({}, {'thread': {'enabled': True}})
+
     def test_add_lidar_wifi_firmware_stages_both_driver_names(self):
         stage = self.directory / 'wifi-stage'
         stage.mkdir()
@@ -1049,6 +1125,15 @@ class LidarImageTests(unittest.TestCase):
         self.assertEqual(result['size_budget']['margin_to_16mib_bytes'],
                          budget['margin_to_16mib_bytes'])
         self.assertGreater(budget['margin_to_16mib_bytes'], 0)
+
+    def test_staged_radio_image_with_seven_hooks_verifies(self):
+        # The staged fixture carries every product hook the shared plane
+        # sources.  A verifier that expects fewer rejects the radio image even
+        # though the builder staged it correctly.
+        boot, _record, manifest = self.package()
+        self.assertEqual(set(manifest['hooks']['files']),
+                         set(verifier.PRODUCT_HOOKS))
+        self.verify(boot, manifest)
 
     def test_image_appends_only_our_tree(self):
         boot, record, manifest = self.package()
