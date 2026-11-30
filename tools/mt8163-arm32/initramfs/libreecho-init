@@ -1320,13 +1320,27 @@ else
     pmsg_marker watchdog-feeder-withheld
 fi
 VENDOR_ASSETS_OK=0
-if [ "${DATA_MOUNTED:-0}" -eq 1 ] &&
-        [ -x /usr/local/sbin/libreecho-vendor-import ] &&
-        [ -x /sbin/wmt_configure ] &&
+# The importer reads the owner's stock system_a and selects the firmware family
+# from /etc/libreecho/target.  The wmt helpers only exist for the MT8163 stack,
+# so their presence gates the shared path; an image whose importer needs no
+# helper for its own firmware layout ships a vendor-import-ready hook instead.
+# Loading the identity here also refuses a target file this loader cannot map.
+load_image_target || true
+vendor_tools_present=0
+if [ -x /sbin/wmt_configure ] &&
         [ -x /sbin/wmt_responder ] &&
         [ -x /sbin/wmt_bt_on ] &&
         [ -x /sbin/wmt_stock_compat ] &&
         [ -x /sbin/wmt_launcher ]; then
+    vendor_tools_present=1
+fi
+vendor_import_ready=0
+if [ "$vendor_tools_present" -eq 1 ] || le_hook vendor-import-ready; then
+    vendor_import_ready=1
+fi
+if [ "${DATA_MOUNTED:-0}" -eq 1 ] &&
+        [ -x /usr/local/sbin/libreecho-vendor-import ] &&
+        [ "$vendor_import_ready" -eq 1 ]; then
     if DATA_ROOT=/data /usr/local/sbin/libreecho-vendor-import \
             >/tmp/vendor-import.log 2>&1; then
         VENDOR_ASSETS_OK=1

@@ -28,6 +28,7 @@ directory.  Images that stage none keep the shared defaults.
 | `wireless-activate` | `start_wifi_network_sequence` | Activate the product wireless stack instead of the shared WMT sequence; a non-1 status replaces it. |
 | `wireless-post-activate` | `start_wifi_network_sequence`, after wlan0 exists | Resume a wireless function the activation hook released. |
 | `wifi-profile-repair` | `libreecho-wifi start` | Add a roaming parameter to a client profile written before that parameter existed. |
+| `vendor-import-ready` | `libreecho-init` vendor gate | Skip the MT8163 wmt-helper requirement for an importer that stages its own firmware layout. |
 
 Adding a hook name also means adding it to the image builder's hook-name
 tuple; the builder refuses a hook directory whose names differ, and stages
