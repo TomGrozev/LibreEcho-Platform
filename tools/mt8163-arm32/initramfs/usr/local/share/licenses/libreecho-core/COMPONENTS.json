@@ -1,7 +1,7 @@
 {
   "components": [
     {
-      "id": "linux-6.1",
+      "id": "linux-6.18",
       "license": "GPL-2.0-only",
       "source": "https://github.com/aslater3/LibreEcho-Linux",
       "version": "source-commit-in-image-manifest"
