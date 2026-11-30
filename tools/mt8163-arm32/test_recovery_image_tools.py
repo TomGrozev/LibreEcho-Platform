@@ -1887,6 +1887,25 @@ class VendorAssetContractTests(unittest.TestCase):
             for name in names:
                 self.assertTrue((update / name).exists(), name)
 
+    def test_data_cleanup_keeps_failure_logs_for_the_rollback(self) -> None:
+        """#394: the logs reconcile preserves must outlive the next boot."""
+        cleanup = TOOLS_DIR / "initramfs/libreecho-data-cleanup"
+        with tempfile.TemporaryDirectory() as temporary:
+            data_root = Path(temporary) / "data"
+            logs = data_root / "libreecho/logs"
+            logs.mkdir(parents=True)
+            (logs / "reconcile-failure.log").write_text("evidence\n")
+            result = subprocess.run(
+                ["/bin/sh", str(cleanup)],
+                env={**os.environ, "LIBREECHO_DATA_TEST_MODE": "1",
+                     "DATA_ROOT": str(data_root)},
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn("DATA_CLEANUP_REMOVED=libreecho/logs", result.stdout)
+            self.assertNotIn("DATA_CLEANUP_TOLERATED=libreecho/logs", result.stderr)
+            self.assertEqual((logs / "reconcile-failure.log").read_text(), "evidence\n")
+
     def test_data_contract_keeps_owner_local_services(self) -> None:
         """#170: /data/libreecho/local is the owner's; never cleaned or fatal."""
         cleanup = TOOLS_DIR / "initramfs/libreecho-data-cleanup"
