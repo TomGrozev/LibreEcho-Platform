@@ -17,6 +17,9 @@ KERNEL_HEADERS=${LIBREECHO_AIRPLAY_KERNEL_HEADERS:-}
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
 AIRPLAY_AUDIO_SOURCE=${LIBREECHO_AIRPLAY_AUDIO_SOURCE:-$SCRIPT_DIR/airplay_audio.c}
 AUDIO_ENGINE_SOURCE=${LIBREECHO_AUDIO_ENGINE_SOURCE:-$SCRIPT_DIR/audio_engine.c}
+# Extra compile flags for the production engine only, so a build can select a
+# compile-time target variant.  An unset value leaves the default engine.
+AUDIO_ENGINE_CFLAGS=${LIBREECHO_AUDIO_ENGINE_CFLAGS:-}
 AUDIO_SINK_SOURCE=${LIBREECHO_AUDIO_SINK_SOURCE:-$SCRIPT_DIR/audio_sink.c}
 AUDIO_TIMING_SOURCE=${LIBREECHO_AUDIO_TIMING_SOURCE:-$SCRIPT_DIR/audio_timing.c}
 AUDIO_VISUALIZER_SOURCE=${LIBREECHO_AUDIO_VISUALIZER_SOURCE:-$SCRIPT_DIR/audio_visualizer.c}
@@ -288,7 +291,7 @@ build_audio_components() {
         -o "$objects/airplay_audio.o"
     "$CC" $bridge_cflags "$objects/airplay_audio.o" -lm \
         -o "$OUTPUT/libreecho-airplay-audio"
-    "$CC" $bridge_cflags -c "$AUDIO_ENGINE_SOURCE" \
+    "$CC" $bridge_cflags $AUDIO_ENGINE_CFLAGS -c "$AUDIO_ENGINE_SOURCE" \
         -o "$objects/audio_engine.o"
     "$CC" $bridge_cflags -c "$AUDIO_SINK_SOURCE" \
         -o "$objects/audio_sink.o"
