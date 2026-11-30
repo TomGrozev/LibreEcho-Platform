@@ -126,6 +126,51 @@ class LidarParserTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
 
 
+class SharedHookTests(unittest.TestCase):
+    def test_shared_init_calls_every_product_hook(self):
+        init = (SHARED / 'initramfs/libreecho-init').read_text()
+        for hook in ('wireless-activate', 'wireless-post-activate',
+                     'vendor-import-ready'):
+            self.assertIn(f'le_hook {hook}', init)
+        # The product gate must come from the shipped hook, not a target-id
+        # branch in the shared loader.
+        self.assertNotIn('"${TARGET_ID:-}" = lidar', init)
+
+    def test_shared_wifi_calls_the_profile_repair_hook(self):
+        wifi = (SHARED / 'initramfs/libreecho-wifi').read_text()
+        self.assertIn('le_hook wifi-profile-repair', wifi)
+        self.assertNotIn('lidar', wifi)
+
+
+class LidarBootctlLayoutTests(unittest.TestCase):
+    """The MT8167 partition set only compiles into the Lidar product build."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cc = shutil.which('cc')
+        if cls.cc is None:
+            raise unittest.SkipTest('cc is not available')
+
+    def preprocess(self, *arguments):
+        result = subprocess.run(
+            [self.cc, '-E', '-P', *arguments,
+             str(SHARED / 'ota/libreecho_bootctl.c')],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_lidar_layout_requires_the_product_define(self):
+        lidar = self.preprocess('-DLIBREECHO_TARGET_LIDAR')
+        self.assertIn('partitions_lidar[]', lidar)
+        self.assertIn('boot_layout = "lidar"', lidar)
+        self.assertIn('"misc", 1024', lidar)
+        self.assertIn('"swdl", 65536', lidar)
+        self.assertIn('"userdata", 9647071', lidar)
+        shared = self.preprocess()
+        self.assertNotIn('partitions_lidar[]', shared)
+        self.assertNotIn('boot_layout = "lidar"', shared)
+
+
 @unittest.skipUnless(Path('/bin/busybox').is_file(), '/bin/busybox is required')
 class LidarV3AcceptanceTests(unittest.TestCase):
     BOOT = b'ANDROID!' + b'\x00' * (16777216 - 8)
