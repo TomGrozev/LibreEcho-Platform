@@ -3186,6 +3186,9 @@ start_feature_service_if_enabled
         self.assertIn("if=/proc/idme/serial", init_script)
         self.assertIn("serial_suffix=${serial#\"$serial_prefix\"}", init_script)
         self.assertIn('hostname="LibreEcho-$serial_suffix"', init_script)
+        # An unreadable serial must not leave the kernel default "(none)".
+        self.assertIn("hostname=libreecho", init_script)
+        self.assertIn("hostname_source=fallback", init_script)
         self.assertIn("/proc/sys/kernel/hostname", init_script)
         self.assertIn('log "hostname-set:$hostname:$hostname_source"', init_script)
 
