@@ -83,6 +83,8 @@ atomic_write()
 
 hardware()
 {
+    hw=$(value_of hardware "$TARGET_FILE")
+    [ -z "$hw" ] || { printf '%s\n' "$hw"; return 0; }
     case $(value_of target_id "$TARGET_FILE") in
         radar_puffin) echo radar ;;
         biscuit) echo biscuit ;;
