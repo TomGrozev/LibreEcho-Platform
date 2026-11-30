@@ -658,7 +658,13 @@ class RadarTreeDiffTests(unittest.TestCase):
                            'add_ssh_bundle': 'b82b051f1e05d650aa5ac9387c7f1ed46b14e0ca3db86b7b1083382b57a976c1'}
             for name, digest in v3_reviewed.items():
                 self.assertEqual(hashlib.sha256(new_functions[name].encode()).hexdigest(), digest, name)
-            for name in old_functions.keys() & new_functions.keys() - {'main', 'add_overlay', 'add_ota_tools'} - v3_reviewed.keys():
+            # microWakeWord packaging replaces the reduced openWakeWord runtime,
+            # so pin its reviewed staging source instead of the base copy.
+            wakeword_reviewed = {
+                'add_wakeword_external_payload': '0c3d4a26aa881a292835d125f39cbad5ac89be021bab326672954db37ac63a5f'}
+            for name, digest in wakeword_reviewed.items():
+                self.assertEqual(hashlib.sha256(new_functions[name].encode()).hexdigest(), digest, name)
+            for name in old_functions.keys() & new_functions.keys() - {'main', 'add_overlay', 'add_ota_tools'} - v3_reviewed.keys() - wakeword_reviewed.keys():
                 expected = esphome_functions[name] if name in esphome_changed else old_functions[name]
                 self.assertEqual(expected, new_functions[name], name)
             summary = {'base': self.BASE, 'evidence_class': 'unit_staging_not_ARM_image',
