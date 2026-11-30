@@ -1334,14 +1334,16 @@ static int32_t reply_current_q15 = -1;
 static int32_t logical_master_gain(int percent);
 static int logical_master_volume(const char *root);
 
-static int read_reply_volume(const char *root)
+/* A logical 0..100 level file as audiod publishes it ("N" or "N\n");
+ * -1 when absent, not a regular file, or malformed. */
+static int read_percent_file(const char *root, const char *name)
 {
 	char path[256], text[16], *end;
 	struct stat st;
 	int fd, n;
 	long value;
 
-	n = snprintf(path, sizeof(path), "%s/%s", root, REPLY_VOLUME_FILE);
+	n = snprintf(path, sizeof(path), "%s/%s", root, name);
 	if (n < 0 || n >= (int)sizeof(path))
 		return -1;
 	fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
@@ -1363,6 +1365,64 @@ static int read_reply_volume(const char *root)
 	    (*end == '\n' && end[1] != '\0') || value < 0 || value > 100)
 		return -1;
 	return (int)value;
+}
+
+static int read_reply_volume(const char *root)
+{
+	return read_percent_file(root, REPLY_VOLUME_FILE);
+}
+
+/*
+ * Owner media duck level (LibreEcho-UI #550).  audiod publishes the residual
+ * media level under higher-priority audio as duck.volume, a logical 0..100
+ * amplitude percent beside reply.volume; it is absent while the compiled
+ * MEDIA_DUCK_Q15 (~25 %) applies.  While a level is published, esphomed may
+ * also hold the duck for a whole voice turn (wake to reply) with duck.hold:
+ * an empty regular file it re-touches about once a second while the turn is
+ * listening or thinking, and removes at playback start or turn end.  A hold
+ * older than DUCK_HOLD_FRESH_S (or dated in the future, after a clock step)
+ * is ignored, so a crashed writer cannot keep music ducked.  Both files are
+ * re-read once per period beside reply.volume; anything malformed means the
+ * compiled default and no hold.
+ */
+#define DUCK_VOLUME_FILE "duck.volume"
+#define DUCK_HOLD_FILE "duck.hold"
+#define DUCK_HOLD_FRESH_S 3
+static int32_t media_duck_q15 = MEDIA_DUCK_Q15;
+static int media_duck_hold;
+
+static int32_t duck_percent_q15(int percent)
+{
+	if (percent < 0)
+		return MEDIA_DUCK_Q15;
+	if (percent > 100)
+		percent = 100;
+	return (int32_t)((percent * 32768 + 50) / 100);
+}
+
+static int duck_hold_fresh(const char *root, time_t now)
+{
+	char path[256];
+	struct stat st;
+	int n = snprintf(path, sizeof(path), "%s/%s", root, DUCK_HOLD_FILE);
+
+	if (n < 0 || n >= (int)sizeof(path) || lstat(path, &st) < 0 ||
+	    !S_ISREG(st.st_mode))
+		return 0;
+	return st.st_mtime <= now + 1 && now - st.st_mtime <= DUCK_HOLD_FRESH_S;
+}
+
+static void apply_duck_settings(const char *root)
+{
+	int percent = read_percent_file(root, DUCK_VOLUME_FILE);
+
+	media_duck_q15 = duck_percent_q15(percent);
+	media_duck_hold = percent >= 0 && duck_hold_fresh(root, time(NULL));
+}
+
+static int32_t media_duck_gain(int32_t gain)
+{
+	return (int32_t)(((int64_t)gain * media_duck_q15) >> 15);
 }
 
 /* Refresh the reply level once per period, beside the master read. */
@@ -1858,6 +1918,7 @@ static int read_sources(struct source_bus *sources, const char *root)
 	ap->gain_q15 = ap->airplay_last_gain;
 	sources[SOURCE_MEDIA].gain_q15 = read_media_gain(root);
 	apply_reply_volume(root);
+	apply_duck_settings(root);
 	return received_any;
 }
 
@@ -2042,7 +2103,8 @@ static int32_t mix_sources_frame(const struct source_bus *sources,
     int higher_priority =
         source_period_ready(&sources[SOURCE_SYSTEM]) ||
         source_period_ready(&sources[SOURCE_ANNOUNCEMENT]) ||
-        source_period_ready(&sources[SOURCE_ALARM]);
+        source_period_ready(&sources[SOURCE_ALARM]) ||
+        media_duck_hold;
     int alarm_active = source_period_ready(&sources[SOURCE_ALARM]);
     int32_t mixed = 0;
     unsigned int source;
@@ -2068,7 +2130,7 @@ static int32_t mix_sources_frame(const struct source_bus *sources,
 			gain = 0;
 		else if ((source == SOURCE_MEDIA || source == SOURCE_AIRPLAY) &&
 			 higher_priority)
-			gain = (gain * MEDIA_DUCK_Q15) >> 15;
+			gain = media_duck_gain(gain);
 		mixed += (int32_t)(((int64_t)mono * gain) >> 15);
 	}
 	/*
@@ -2086,7 +2148,7 @@ static int32_t mix_sources_frame(const struct source_bus *sources,
 		if (alarm_active)
 			gain = 0;
 		else if (higher_priority)
-			gain = (gain * MEDIA_DUCK_Q15) >> 15;
+			gain = media_duck_gain(gain);
 		mixed += (int32_t)(((int64_t)mono * gain) >> 15);
 	}
 	return mixed;
