@@ -137,8 +137,44 @@ printf 'OK %s\\n' "$DEV_RELEASE_TAG"
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertIn('stable-unchanged',result.stdout)
 
+    def test_legacy_and_neutral_tags_resolve_to_the_same_asset(self):
+        # Old pattern: libreecho-<slug>-<build id>.ota.tar from radar-puffin-build-*.
+        # New pattern: the same asset name from libreecho-build-*.
+        build_id = TAG.removeprefix('radar-puffin-')
+        neutral = 'libreecho-' + build_id
+        for tag in (TAG, neutral):
+            with self.subTest(tag=tag):
+                result=self.run_resolver((tag+'\n'+'d'*64+'\n').encode())
+                self.assertEqual(result.returncode,0,result.stderr+result.stdout)
+                self.assertIn('/download/'+tag+'/libreecho-radar-puffin-'+build_id+'.ota.tar', result.stdout.splitlines()[0])
+                self.assertEqual(result.stdout.splitlines()[1], tag)
+
+    def test_neutral_nightly_tag_resolves(self):
+        tag = 'libreecho-nightly-' + 'a'*7 + '-' + 'b'*16 + '-' + 'c'*16
+        result=self.run_resolver((tag+'\n'+'d'*64+'\n').encode(), target='biscuit')
+        self.assertEqual(result.returncode,0,result.stderr+result.stdout)
+        self.assertIn('/download/'+tag+'/libreecho-biscuit-nightly-'+'a'*7+'-'+'b'*16+'-'+'c'*16+'.ota.tar', result.stdout)
+
+    def test_dev_build_id_accepts_both_prefixes_only(self):
+        function = SOURCE.read_text().split('dev_build_id()\n', 1)[1].split('\nload_fetch_target()', 1)[0]
+        script = 'dev_build_id()\n' + function + '\n'
+        cases = {
+            TAG: TAG.removeprefix('radar-puffin-'),
+            'libreecho-build-' + 'a'*7 + '-' + 'b'*16 + '-' + 'c'*16: 'build-' + 'a'*7 + '-' + 'b'*16 + '-' + 'c'*16,
+        }
+        for tag, expected in cases.items():
+            with self.subTest(tag=tag):
+                result = subprocess.run(['sh', '-c', script + 'dev_build_id "$1"', 'sh', tag], text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected + '\n')
+        for tag in ('biscuit-build-' + 'a'*7 + '-' + 'b'*16 + '-' + 'c'*16, 'latest', ''):
+            with self.subTest(tag=tag):
+                result = subprocess.run(['sh', '-c', script + 'dev_build_id "$1" || exit 1', 'sh', tag], text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, '')
+
     def test_rejects_wrong_tags(self):
-        for tag in ('latest','radar-puffin-v0.13.11','../other',TAG+'?x'):
+        for tag in ('latest','radar-puffin-v0.13.11','libreecho-v0.15.0','libreecho-build-'+'a'*8+'-'+'b'*16+'-'+'c'*16,'../other',TAG+'?x'):
             result=self.run_resolver((tag+'\n'+'d'*64+'\n').encode())
             self.assertNotEqual(result.returncode,0,tag)
 

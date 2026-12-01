@@ -91,6 +91,24 @@ class ActiveDevicePingTests(unittest.TestCase):
         self.assertIn("--proto", args)
         self.assertEqual(args[args.index("--proto") + 1], "=https")
 
+    def test_neutral_tag_gives_the_same_short_sha(self) -> None:
+        # Phase 1: the product-neutral libreecho-build-* tag yields the same
+        # short commit as the legacy radar-puffin-build-* tag.
+        neutral = TAG.replace("radar-puffin-", "libreecho-", 1)
+        (self.tmp / "gen/txn-1/target.manifest").write_text(f"board=radar_puffin\nrelease={neutral}\nversion=0.14.0\n")
+        self.assertEqual(self.run_ping("run").returncode, 0)
+        body, _ = self.sent()
+        self.assertEqual(body["build"], "cc238ba")
+
+    def test_garbage_tag_sends_no_build(self) -> None:
+        for tag in ("libreecho-v0.15.0", "libreecho-build-cc238b-8eb6e5d5bb1f203d-34bf2f0e787f4f6a",
+                    "other-build-cc238ba-8eb6e5d5bb1f203d-34bf2f0e787f4f6a", "libreecho-build-CC238BA-8eb6e5d5bb1f203d-34bf2f0e787f4f6a"):
+            with self.subTest(tag=tag):
+                (self.tmp / "gen/txn-1/target.manifest").write_text(f"board=radar_puffin\nrelease={tag}\nversion=0.14.0\n")
+                # A dev build whose tag yields no short SHA is not sent at all.
+                self.assertNotEqual(self.run_ping("run").returncode, 0)
+                self.assertFalse(self.curl_log.exists())
+
     def test_stable_payload_has_no_build_and_biscuit_maps(self) -> None:
         self.write_identity("biscuit", "0.14.0", "stable")
         self.assertEqual(self.run_ping("run").returncode, 0)
