@@ -35,8 +35,10 @@ The Echo Plus 2nd Gen GPT measured from the live unit has no wrapper partitions
 and no `recovery` partition. The stores are `boot_a` (`/dev/mmcblk0p10`, 32768
 sectors) and `boot_b` (`/dev/mmcblk0p11`, 32768 sectors). `misc`
 (`/dev/mmcblk0p8`) is 1024 sectors, not 1025, and p12 is `swdl` at 65536 sectors
-where the MT8163 GPT has `recovery`. `persist` is p9 and `userdata` is p16 at
-9647071 sectors, accepted exactly.
+where the MT8163 GPT has `recovery`. `persist` is p9 and `userdata` is p16; the
+table lists 9647071 sectors as the reviewed size, and the contract accepts any
+live GPT size from 2137088 through 33554432 sectors, the same bounds as the
+installer (9974751 sectors on the unit whose boot areas are 4 MiB).
 
 Lidar starts as `boot_store_mode=slotted` because whether its LK loads `boot_b`
 for suffix B is not yet measured. The decision lives in one entry of the

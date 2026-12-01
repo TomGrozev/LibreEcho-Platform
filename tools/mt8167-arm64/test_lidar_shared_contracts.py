@@ -165,7 +165,8 @@ class LidarBootctlLayoutTests(unittest.TestCase):
         self.assertIn('boot_layout = "lidar"', lidar)
         self.assertIn('"misc", 1024', lidar)
         self.assertIn('"swdl", 65536', lidar)
-        self.assertIn('"userdata", 9647071', lidar)
+        userdata = next(size for _, name, size in targets.PARTITIONS if name == 'userdata')
+        self.assertIn(f'"userdata", {userdata}', lidar)
         shared = self.preprocess()
         self.assertNotIn('partitions_lidar[]', shared)
         self.assertNotIn('boot_layout = "lidar"', shared)
@@ -229,7 +230,7 @@ class LidarBootctlStoreModeTests(unittest.TestCase):
     def call(command):
         return subprocess.run(command, capture_output=True, text=True)
 
-    def layout_status(self, records):
+    def layout_call(self, records):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for index, (name, size) in records.items():
@@ -237,9 +238,12 @@ class LidarBootctlStoreModeTests(unittest.TestCase):
                 directory.mkdir()
                 (directory / 'size').write_text(str(size) + '\n')
                 (directory / 'uevent').write_text('DEVTYPE=partition\nPARTNAME=' + name + '\n')
-            result = self.call([str(self.binary), str(root), 'status'])
-            self.assertEqual(result.returncode, 0, result.stderr)
-            return dict(line.split('=', 1) for line in result.stdout.splitlines())
+            return self.call([str(self.binary), str(root), 'status'])
+
+    def layout_status(self, records):
+        result = self.layout_call(records)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return dict(line.split('=', 1) for line in result.stdout.splitlines())
 
     def lidar_records(self):
         return {8: ('misc', 1024), 9: ('persist', 32768),
@@ -256,12 +260,27 @@ class LidarBootctlStoreModeTests(unittest.TestCase):
         self.assertEqual(status['wrapper_a'], '-')
         self.assertEqual(status['wrapper_b'], '-')
 
+    def test_lidar_userdata_accepts_the_installer_range(self):
+        # The reviewed units are 9647071 sectors and 9974751 sectors (4 MiB
+        # boot areas); the installer also accepts every size between its
+        # USERDATA_MIN_BYTES and USERDATA_MAX_BYTES bounds.
+        for sectors in (9647071, 9974751, 2137088, 33554432):
+            with self.subTest(sectors=sectors):
+                records = self.lidar_records()
+                records[16] = ('userdata', sectors)
+                self.assertEqual(self.layout_status(records)['boot_layout'], 'lidar')
+        for sectors in (2137087, 33554433):
+            with self.subTest(sectors=sectors):
+                records = self.lidar_records()
+                records[16] = ('userdata', sectors)
+                result = self.layout_call(records)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertNotIn('boot_layout=lidar', result.stdout)
+
     def test_lidar_near_miss_geometry_is_rejected(self):
         # misc is the MT8163 size, and p12 is absent or short: neither the
         # MT8163 sets nor the Lidar set may match, so the probe fails closed.
-        for field, value in (('misc', 1023), ('swdl', 65535),
-                             ('swdl', 32768), ('userdata', 9647070),
-                             ('userdata', 2137088)):
+        for field, value in (('misc', 1023), ('swdl', 65535), ('swdl', 32768)):
             with self.subTest(field=field, value=value):
                 records = self.lidar_records()
                 for index, (name, _) in list(records.items()):
@@ -270,30 +289,14 @@ class LidarBootctlStoreModeTests(unittest.TestCase):
                         break
                 else:
                     self.fail(f'no {field} record')
-                with tempfile.TemporaryDirectory() as tmp:
-                    root = Path(tmp)
-                    for index, (name, size) in records.items():
-                        directory = root / f'mmcblk0p{index}'
-                        directory.mkdir()
-                        (directory / 'size').write_text(str(size) + '\n')
-                        (directory / 'uevent').write_text(
-                            'DEVTYPE=partition\nPARTNAME=' + name + '\n')
-                    result = self.call([str(self.binary), str(root), 'status'])
-                    self.assertNotEqual(result.returncode, 0, result.stdout)
-                    self.assertNotIn('boot_layout=lidar', result.stdout)
+                result = self.layout_call(records)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertNotIn('boot_layout=lidar', result.stdout)
 
     def test_lidar_missing_swdl_partition_is_rejected(self):
         records = self.lidar_records()
         del records[12]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for index, (name, size) in records.items():
-                directory = root / f'mmcblk0p{index}'
-                directory.mkdir()
-                (directory / 'size').write_text(str(size) + '\n')
-                (directory / 'uevent').write_text('DEVTYPE=partition\nPARTNAME=' + name + '\n')
-            result = self.call([str(self.binary), str(root), 'status'])
-            self.assertNotEqual(result.returncode, 0)
+        self.assertNotEqual(self.layout_call(records).returncode, 0)
 
 
 @unittest.skipUnless(BUSYBOX, 'busybox is required')

@@ -47,8 +47,9 @@ struct partition_contract {
  *
  * The Lidar layout is the MT8167 GPT measured from the live unit. misc is 1024
  * sectors rather than 1025 and p12 is a 65536-sector swdl partition where the
- * MT8163 GPT has recovery, so a unit can only match one set. userdata is exact:
- * the host installer formats the measured 9647071-sector partition.
+ * MT8163 GPT has recovery, so a unit can only match one set. userdata keeps the
+ * size the live GPT reports, as on the MT8163 layouts: 9647071 sectors on the
+ * reviewed unit, 9974751 on a unit whose boot areas are 4 MiB.
  */
 static const struct partition_contract partitions_amonet[] = {
     {"/dev/mmcblk0p8", "/sys/class/block/mmcblk0p8", "misc", 1025},
@@ -105,11 +106,15 @@ static int read_text(const char *path, char *output, size_t size)
 /* Every partition except userdata must match its reviewed size exactly.
  *
  * userdata is never written by this tool and only proves which device node is
- * the data partition, so its size is a floor (the smallest reviewed layout)
- * with a sane upper bound, not an allowlist: stock Radar keeps its full
- * 2588639-sector userdata (LibreEcho #257, Platform #249).  Filesystem identity
- * is enforced where /data is mounted (libreecho-init).  Strict decimal parsing
- * still rejects signs, leading zeros, suffixes, whitespace and overflow. */
+ * the data partition, so its size is a range, not an allowlist: stock Radar
+ * keeps its full 2588639-sector userdata (LibreEcho #257, Platform #249), and
+ * each Lidar unit keeps the size its live GPT reports.  The bounds are the
+ * installer's USERDATA_MIN_BYTES and USERDATA_MAX_BYTES in
+ * tools/libreecho-install.py (LibreEcho), converted to 512-byte sectors; keep
+ * these bounds in step with it.  Filesystem identity is enforced where /data is
+ * mounted (libreecho-init).  Strict decimal parsing still rejects signs,
+ * leading zeros, suffixes, whitespace and overflow. */
+#define USERDATA_MIN_SECTORS 2137088UL
 #define USERDATA_MAX_SECTORS 33554432UL
 
 static int parse_sectors(const char *text, unsigned long *value)
@@ -138,10 +143,10 @@ static int partition_sectors_match(const struct partition_contract *contract,
     if (strcmp(text, expected) == 0)
         return 1;
     if (strcmp(contract->device, "/dev/mmcblk0p16") ||
-        strcmp(contract->name, "userdata") || contract->sectors != 2137088UL)
+        strcmp(contract->name, "userdata"))
         return 0;
     return parse_sectors(text, &sectors) == 0 &&
-           sectors >= contract->sectors && sectors <= USERDATA_MAX_SECTORS;
+           sectors >= USERDATA_MIN_SECTORS && sectors <= USERDATA_MAX_SECTORS;
 }
 
 /* Probing a layout the unit does not use must stay quiet: printing its contract
