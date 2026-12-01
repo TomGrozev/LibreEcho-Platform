@@ -1420,6 +1420,23 @@ def add_ui_bundle(stage: Path, bundle: Path, source: Path,
     if f"source_diff_sha256={expected_diff_sha256}" not in manifest_lines:
         raise SystemExit("ERROR: UI source diff identity does not match the requested pin")
 
+    # A matching source pin is not enough: the UI compiles per-target adapters,
+    # so a bundle for another board would ship the wrong ones.
+    image_target = manifest.get("board")
+    if not isinstance(image_target, str) or not image_target:
+        raise SystemExit("ERROR: UI bundle target is unknown: image board is unset")
+    target_lines = [line for line in manifest_lines if line.startswith("target=")]
+    if not target_lines:
+        raise SystemExit("ERROR: UI file manifest does not record its target")
+    if len(target_lines) != 1 or not re.fullmatch(r"target=[A-Za-z0-9_.-]+", target_lines[0]):
+        raise SystemExit(f"ERROR: malformed UI file manifest target: {target_lines!r}")
+    bundle_target = target_lines[0][len("target="):]
+    if bundle_target != image_target:
+        raise SystemExit(
+            f"ERROR: UI bundle target {bundle_target!r} does not match image target "
+            f"{image_target!r}"
+        )
+
     bundled_files: dict[str, str] = {}
     for line in manifest_lines:
         if not line.startswith("file="):
@@ -1555,6 +1572,7 @@ def add_ui_bundle(stage: Path, bundle: Path, source: Path,
         "autostart": True,
         "hardware_ownership": "existing-control-plane",
         "source": str(source.resolve()),
+        "target": image_target,
         "commit": expected_commit,
         "diff_sha256": expected_diff_sha256,
         "manifest_sha256": sha256(manifest_data),

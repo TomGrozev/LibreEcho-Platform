@@ -871,11 +871,17 @@ def validate_ui(entries: dict[str, Entry], manifest: dict[str, object],
 
     if expected_commit is None or expected_diff_sha256 is None:
         fail("UI source identities are incomplete")
+    # validate_target_identity has already tied the manifest board to the CLI
+    # target; the recorded UI target must agree with it.
+    target = manifest.get("board")
+    if not isinstance(target, str) or not target:
+        fail("UI target identity is missing")
     expected_policy = {
         "enabled": True,
         "activation": "automatic-after-loopback",
         "autostart": True,
         "hardware_ownership": "existing-control-plane",
+        "target": target,
         "commit": expected_commit,
         "diff_sha256": expected_diff_sha256,
         "manifest_sha256": expected_manifest_sha256,
