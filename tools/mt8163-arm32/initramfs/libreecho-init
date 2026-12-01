@@ -893,6 +893,11 @@ input_node_worker()
 input_node_worker &
 log input-node-worker-started
 
+# Product radio wiring may need character devices the reduced ramdisk does not
+# expose.  The image ships a radio-devnodes worker when it does; an image
+# without one has nothing to create.
+le_hook radio-devnodes &
+
 # Linux 6.1 has no Android android_usb class.  Compose an ADB-only gadget with
 # ConfigFS and FunctionFS, and bind the UDC only after adbd publishes endpoints.
 ADBD_TRANSPORT_FILE=/etc/libreecho/adb-transport
@@ -2525,6 +2530,9 @@ start_ui_services()
     # services="logd networkd timed audiod micd ledd buttond btd esphomed web"
     stop_ui_voice_owners || log ui-conflicting-owner-continuing
     start_shared_discovery_runtime
+    # A product radio service starts only after the shared responder is up.
+    # An image that stages none has no hook.
+    le_hook radio-service || :
     log feature-services-deferred-until-staged
     for service in $services; do
         # On a recovery boot the boot-path Wi-Fi worker may still be creating
