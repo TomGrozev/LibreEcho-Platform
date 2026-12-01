@@ -133,6 +133,13 @@ for path in \
     "$DATA_ROOT/libreecho/payloads"; do
     remove_path "$path"
 done
+# Kept only as a plain directory.  A symlink or a file in its place was removed
+# here before and still is, so the contract check below does not fail on it and
+# the reconciler's copies cannot be written through a link out of /data.
+LOGS_ROOT="$DATA_ROOT/libreecho/logs"
+if [ -L "$LOGS_ROOT" ] || { [ -e "$LOGS_ROOT" ] && [ ! -d "$LOGS_ROOT" ]; }; then
+    remove_path "$LOGS_ROOT"
+fi
 
 # A .previous payload was produced by the old feature stager.  It is not an
 # OTA rollback artifact: A/B rollback is the boot slot, while feature payloads
