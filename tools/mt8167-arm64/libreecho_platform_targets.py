@@ -50,6 +50,13 @@ CODEC_PROFILES = ('Flat',)
 PCM_FORMATS = ('s16_le', 's24_3le', 's32_le')
 CAPTURE_ROLES = ('mic0', 'mic1', 'mic2', 'mic3', 'mic4', 'mic5', 'mic6',
                  'line-in')
+# Control names and values are data, not code: the UI and the engine look up
+# the same strings the image renders.  The lengths keep a malformed profile
+# from consuming the fixed engine line buffer.
+AUDIO_TEXT_LIMIT = 96
+AUDIO_ADC_LIMIT = 16
+AUDIO_TEMPLATE = re.compile(r'[^%]*%s[^%]*')
+AUDIO_ADC = re.compile(r'ADC[0-9]+')
 AUDIO_KEYS = (
     'speaker_chain', 'codec_profile', 'hp_driver_gain', 'lo_driver_gain',
     'pre_gain_db', 'bass_makeup_db',
@@ -59,6 +66,11 @@ AUDIO_KEYS = (
     'capture_format', 'capture_roles', 'capture_chain',
     'aec_source', 'aec_card', 'aec_device', 'aec_rate', 'aec_channels',
     'aec_format',
+    'default_volume', 'chirp_amplitude',
+    'output_route_control', 'output_route_value', 'output_route_disabled_value',
+    'playback_switch_control', 'output_mixer_left', 'output_mixer_right',
+    'capture_adcs', 'capture_left_switch_template',
+    'capture_right_switch_template', 'capture_volume_template',
 )
 TARGETS = {
     'lidar': {
@@ -88,6 +100,22 @@ TARGETS = {
             'capture_chain': 'lidar',
             'aec_source': 'separate-pcm', 'aec_card': 0, 'aec_device': 2,
             'aec_rate': 48000, 'aec_channels': 2, 'aec_format': 's16_le',
+            # First boot starts at the -40 dB point of the logical taper;
+            # cues sit at -6 dBFS peak.  The mixer names below are the
+            # AIC32x4 controls Amazon's boot sequence drives.
+            'default_volume': 35, 'chirp_amplitude': 16384.0,
+            'output_route_control': 'Output Route',
+            'output_route_value': 'Speaker',
+            'output_route_disabled_value': 'Line Out',
+            'playback_switch_control': 'LO DAC Playback Switch',
+            'output_mixer_left': 'LOL Output Mixer L_DAC Switch',
+            'output_mixer_right': 'LOR Output Mixer R_DAC Switch',
+            'capture_adcs': 'ADC1,ADC2,ADC3,ADC4',
+            'capture_left_switch_template':
+                '%s Left Input DIF_2L_3L Capture Switch',
+            'capture_right_switch_template':
+                '%s Right Input DIF_2R_3R Capture Switch',
+            'capture_volume_template': '%s PGA Capture Volume',
         },
         'partitions': PARTITIONS,
         'storage_sector_size': STORAGE_SECTOR_SIZE,
@@ -103,6 +131,42 @@ def _integer(audio: dict, key: str, low: int, high: int | None = None) -> int:
         raise ValueError(f'{key} must be an integer >= {low}')
     if high is not None and value > high:
         raise ValueError(f'{key} must be an integer <= {high}')
+    return value
+
+
+def _text(audio: dict, key: str) -> str:
+    """A printable, bounded single-line profile value."""
+    value = audio[key]
+    if (not isinstance(value, str) or not value or len(value) > AUDIO_TEXT_LIMIT
+            or not value.isascii()
+            or any(ord(character) < 0x20 or ord(character) == 0x7f
+                   for character in value)):
+        raise ValueError(
+            f'{key} must be 1..{AUDIO_TEXT_LIMIT} printable ASCII characters')
+    return value
+
+
+def _template(audio: dict, key: str) -> str:
+    value = _text(audio, key)
+    if AUDIO_TEMPLATE.fullmatch(value) is None:
+        raise ValueError(f'{key} must contain exactly one %s placeholder')
+    return value
+
+
+def _adc_list(audio: dict, key: str) -> str:
+    value = _text(audio, key)
+    adcs = value.split(',')
+    if (len(adcs) > AUDIO_ADC_LIMIT or len(set(adcs)) != len(adcs)
+            or any(AUDIO_ADC.fullmatch(adc) is None for adc in adcs)):
+        raise ValueError(f'{key} must be unique ADC names')
+    return value
+
+
+def _number(audio: dict, key: str, high: float) -> float:
+    value = audio[key]
+    if (not isinstance(value, (int, float)) or isinstance(value, bool)
+            or not 0 <= value <= high):
+        raise ValueError(f'{key} must be a number within 0..{high}')
     return value
 
 
@@ -138,6 +202,16 @@ def validate_audio(audio: dict) -> dict:
     if (not role_list or len(set(role_list)) != len(role_list)
             or any(role not in CAPTURE_ROLES for role in role_list)):
         raise ValueError('capture_roles must be unique known roles')
+    _integer(audio, 'default_volume', 0, 100)
+    _number(audio, 'chirp_amplitude', 32768.0)
+    for key in ('output_route_control', 'output_route_value',
+                'output_route_disabled_value', 'playback_switch_control',
+                'output_mixer_left', 'output_mixer_right'):
+        _text(audio, key)
+    _adc_list(audio, 'capture_adcs')
+    for key in ('capture_left_switch_template',
+                'capture_right_switch_template', 'capture_volume_template'):
+        _template(audio, key)
     return audio
 
 

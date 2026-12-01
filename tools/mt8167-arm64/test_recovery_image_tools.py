@@ -724,12 +724,47 @@ class LidarImageTests(unittest.TestCase):
                       lines)
         self.assertIn('aec_source=separate-pcm', lines)
         self.assertIn('aec_device=2', lines)
+        for expected in (
+            'default_volume=35', 'chirp_amplitude=16384.00',
+            'output_route_control=Output Route',
+            'output_route_value=Speaker',
+            'output_route_disabled_value=Line Out',
+            'playback_switch_control=LO DAC Playback Switch',
+            'output_mixer_left=LOL Output Mixer L_DAC Switch',
+            'output_mixer_right=LOR Output Mixer R_DAC Switch',
+            'capture_adcs=ADC1,ADC2,ADC3,ADC4',
+            'capture_left_switch_template=%s Left Input DIF_2L_3L Capture Switch',
+            'capture_right_switch_template=%s Right Input DIF_2R_3R Capture Switch',
+            'capture_volume_template=%s PGA Capture Volume',
+        ):
+            self.assertIn(expected, lines)
         self.assertEqual([line.split('=', 1)[0] for line in lines[2:]],
                          list(targets.AUDIO_KEYS))
+        good = record['audio']
+        for key, bad in (
+            ('speaker_chain', 'biscuit'),
+            ('default_volume', 101), ('default_volume', -1),
+            ('default_volume', 35.0), ('default_volume', True),
+            ('chirp_amplitude', 40000.0), ('chirp_amplitude', -1.0),
+            ('chirp_amplitude', float('nan')), ('chirp_amplitude', '16384'),
+            ('output_route_control', ''), ('output_route_control', 'x' * 97),
+            ('output_route_value', 'Speaker\nLine 1'),
+            ('output_mixer_left', 'bad\x7fname'),
+            ('capture_adcs', 'ADC1,ADC1'), ('capture_adcs', 'ADC1,MIC2'),
+            ('capture_adcs', ''), ('capture_adcs', 'ADC1,'),
+            ('capture_left_switch_template', 'Left Input'),
+            ('capture_left_switch_template', '%s %s Left Input'),
+            ('capture_left_switch_template', '%d Left Input'),
+            ('capture_right_switch_template', 'x' * 97),
+            ('capture_volume_template', '%s PGA Capture Volume %'),
+            ('extra', 1),
+        ):
+            with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                targets.validate_audio({**good, key: bad})
         with self.assertRaises(ValueError):
-            targets.validate_audio({**record['audio'], 'speaker_chain': 'biscuit'})
-        with self.assertRaises(ValueError):
-            targets.validate_audio({**record['audio'], 'extra': 1})
+            targets.validate_audio(
+                {key: value for key, value in good.items()
+                 if key != 'capture_volume_template'})
 
     def test_add_lidar_identity_writes_the_profile(self):
         stage = self.directory / 'identity-stage'

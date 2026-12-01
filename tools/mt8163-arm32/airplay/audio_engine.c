@@ -2377,6 +2377,63 @@ static int parse_uint(const char *text, unsigned long max, unsigned long *out)
 	*out = value;
 	return 0;
 }
+
+/* Control names, route values and templates are data from the image build,
+ * not free text.  Bound them so a malformed profile cannot fill the fixed
+ * line buffer or smuggle a second record into one line. */
+static int profile_text(const char *text, size_t max)
+{
+	size_t length = 0;
+
+	for (; text[length]; ++length) {
+		unsigned char character = (unsigned char)text[length];
+
+		if (character < 0x20 || character > 0x7e || length >= max)
+			return 0;
+	}
+	return length != 0;
+}
+
+/* A capture control template substitutes one ADC name for exactly one %s;
+ * any other '%' would make the consumer's formatting ambiguous. */
+static int profile_template(const char *text)
+{
+	const char *placeholder = strstr(text, "%s");
+
+	if (!placeholder || strchr(text, '%') != placeholder ||
+	    strstr(placeholder + 2, "%"))
+		return 0;
+	return profile_text(text, 96);
+}
+
+static int profile_adcs(const char *text)
+{
+	char copy[97], *tokens[16], *token, *save = NULL;
+	size_t length = strlen(text);
+	int count = 0, first, second;
+
+	if (!length || length >= sizeof(copy))
+		return 0;
+	memcpy(copy, text, length + 1);
+	for (token = strtok_r(copy, ",", &save); token;
+	     token = strtok_r(NULL, ",", &save)) {
+		const char *digits = token + 3;
+
+		if (strncmp(token, "ADC", 3) || !*digits || count >= 16)
+			return 0;
+		for (; *digits; ++digits)
+			if (*digits < '0' || *digits > '9')
+				return 0;
+		tokens[count++] = token;
+	}
+	if (!count)
+		return 0;
+	for (first = 0; first < count; ++first)
+		for (second = first + 1; second < count; ++second)
+			if (!strcmp(tokens[first], tokens[second]))
+				return 0;
+	return 1;
+}
 #endif
 
 /* Returns 1 parsed, -1 missing, 0 present but rejected. */
@@ -2389,11 +2446,19 @@ static int load_audio_profile(const char *path, struct speaker_profile *out)
 		K_PLAY_FMT, K_CAP_CARD, K_CAP_DEV, K_CAP_RATE, K_CAP_CH,
 		K_CAP_FMT, K_CAP_ROLES, K_CAP_CHAIN, K_AEC_SOURCE, K_AEC_CARD,
 		K_AEC_DEV, K_AEC_RATE, K_AEC_CH, K_AEC_FMT, K_AEC_ROLES,
+		K_DEFAULT_VOLUME, K_CHIRP_AMPLITUDE,
+		K_OUTPUT_ROUTE_CONTROL, K_OUTPUT_ROUTE_VALUE,
+		K_OUTPUT_ROUTE_DISABLED_VALUE, K_PLAYBACK_SWITCH_CONTROL,
+		K_OUTPUT_MIXER_LEFT, K_OUTPUT_MIXER_RIGHT,
+		K_CAPTURE_ADCS, K_CAPTURE_LEFT_SWITCH_TEMPLATE,
+		K_CAPTURE_RIGHT_SWITCH_TEMPLATE, K_CAPTURE_VOLUME_TEMPLATE,
 		K_N
 	};
 	/* The original seven keys are required; the layout keys are optional
 	 * and default to the MT8163 PCM. Capture keys are validated here so a
-	 * renderer bug is caught once, even though playback ignores them. */
+	 * renderer bug is caught once, even though playback ignores them.
+	 * The newer data-only keys are optional too: a profile built before
+	 * they existed keeps the engine's current Lidar behaviour. */
 	static const char *const keys[K_N] = {
 		"schema", "target_id", "speaker_chain", "codec_profile",
 		"hp_driver_gain", "pre_gain_db", "bass_makeup_db",
@@ -2404,6 +2469,12 @@ static int load_audio_profile(const char *path, struct speaker_profile *out)
 		"capture_channels", "capture_format", "capture_roles",
 		"capture_chain", "aec_source", "aec_card", "aec_device",
 		"aec_rate", "aec_channels", "aec_format", "aec_roles",
+		"default_volume", "chirp_amplitude",
+		"output_route_control", "output_route_value",
+		"output_route_disabled_value", "playback_switch_control",
+		"output_mixer_left", "output_mixer_right",
+		"capture_adcs", "capture_left_switch_template",
+		"capture_right_switch_template", "capture_volume_template",
 	};
 	enum { K_REQUIRED = K_LO_GAIN };
 	char text[2048], *line, *save = NULL;
@@ -2562,6 +2633,42 @@ static int load_audio_profile(const char *path, struct speaker_profile *out)
 			/* Mic-side policy; micd consumes it, the engine only checks
 			 * that the renderer emitted a value. */
 			if (!*value)
+				return 0;
+			break;
+		case K_DEFAULT_VOLUME: {
+			unsigned long volume;
+
+			if (parse_uint(value, 100, &volume))
+				return 0;
+			break;
+		}
+		case K_CHIRP_AMPLITUDE: {
+			float amplitude;
+
+			/* A linear peak sample value, not dB; parse_db is the
+			 * bounded strtod shared with the gain keys. */
+			if (parse_db(value, 0.0f, 32768.0f, &amplitude))
+				return 0;
+			break;
+		}
+		case K_OUTPUT_ROUTE_CONTROL:
+		case K_OUTPUT_ROUTE_VALUE:
+		case K_OUTPUT_ROUTE_DISABLED_VALUE:
+		case K_PLAYBACK_SWITCH_CONTROL:
+		case K_OUTPUT_MIXER_LEFT:
+		case K_OUTPUT_MIXER_RIGHT:
+			/* Data-only policy for the UI: validated, not applied here. */
+			if (!profile_text(value, 96))
+				return 0;
+			break;
+		case K_CAPTURE_ADCS:
+			if (!profile_adcs(value))
+				return 0;
+			break;
+		case K_CAPTURE_LEFT_SWITCH_TEMPLATE:
+		case K_CAPTURE_RIGHT_SWITCH_TEMPLATE:
+		case K_CAPTURE_VOLUME_TEMPLATE:
+			if (!profile_template(value))
 				return 0;
 			break;
 #endif

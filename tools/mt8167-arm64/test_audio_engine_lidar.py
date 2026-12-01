@@ -27,14 +27,32 @@ def load(name: str, path: Path):
 
 contract = load("audio_engine_contract", AIRPLAY / "test_audio_engine_contract.py")
 session = load("airplay_session_dsp", AIRPLAY / "test_airplay_session_dsp.py")
+renderer = load("lidar_platform_targets", HERE / "libreecho_platform_targets.py")
 
-LIDAR_PROFILE = (
+LIDAR_REQUIRED = (
     "schema=1\ntarget_id=lidar\nspeaker_chain=lidar\ncodec_profile=Flat\n"
     "hp_driver_gain=6\npre_gain_db=0.00\nbass_makeup_db=0.00\nlo_driver_gain=6\n"
     "playback_card=0\nplayback_device=0\nplayback_rate=48000\n"
     "playback_channels=2\nplayback_format=s16_le\n")
+# Data-only mixer policy rendered beside the playback layout.  The engine
+# validates it so a malformed image fails closed, but its hardcoded AIC32x4
+# sequence still owns playback until the controls move to the profile.
+LIDAR_LAYOUT = (
+    "default_volume=35\nchirp_amplitude=16384.00\n"
+    "output_route_control=Output Route\noutput_route_value=Speaker\n"
+    "output_route_disabled_value=Line Out\n"
+    "playback_switch_control=LO DAC Playback Switch\n"
+    "output_mixer_left=LOL Output Mixer L_DAC Switch\n"
+    "output_mixer_right=LOR Output Mixer R_DAC Switch\n"
+    "capture_adcs=ADC1,ADC2,ADC3,ADC4\n"
+    "capture_left_switch_template=%s Left Input DIF_2L_3L Capture Switch\n"
+    "capture_right_switch_template=%s Right Input DIF_2R_3R Capture Switch\n"
+    "capture_volume_template=%s PGA Capture Volume\n")
+LIDAR_PROFILE = LIDAR_REQUIRED + LIDAR_LAYOUT
 LIDAR_DEFAULT = ("chain=0 flat=1 gain=6 pre=1.000 bass=0.00 lidar=1 card=0 dev=0"
                  " rate=48000 fmt=0")
+LIDAR_REJECTED = ("chain=0 flat=0 gain=6 pre=1.000 bass=0.00 lidar=0 card=0"
+                  " dev=23 rate=48000 fmt=0")
 LIDAR_SUMMARY = (
     '"chain=%d flat=%d gain=%d pre=%.3f bass=%.2f"'
     ' " lidar=%d card=%d dev=%d rate=%u fmt=%d",'
@@ -75,13 +93,71 @@ def check_lidar_chain(text: str) -> None:
 def check_lidar_profile(text: str) -> None:
     harness = contract.build_profile_harness(
         text, summary=LIDAR_SUMMARY,
-        extra_functions=("static int parse_uint(",))
+        extra_functions=("static int parse_uint(", "static int profile_text(",
+                         "static int profile_template(", "static int profile_adcs("))
+    cases = {
+        # A profile built before the data-only keys existed keeps working.
+        "lidar": ((LIDAR_PROFILE, None, None, None), LIDAR_DEFAULT),
+        # The bytes the image build writes must parse in the engine that
+        # ships beside them, not just a hand-written copy of them.
+        "lidar_rendered_profile": (
+            (renderer.audio_profile_bytes("lidar").decode(), None, None, None),
+            LIDAR_DEFAULT),
+        "lidar_legacy_profile": ((LIDAR_REQUIRED, None, None, None),
+                                 LIDAR_DEFAULT),
+        "lidar_template_without_slot": (
+            (LIDAR_PROFILE.replace("%s Left Input", "Left Input"),
+             None, None, None), LIDAR_REJECTED),
+        "lidar_template_two_slots": (
+            (LIDAR_PROFILE.replace("%s Left Input", "%s %s Left Input"),
+             None, None, None), LIDAR_REJECTED),
+        "lidar_template_percent_d": (
+            (LIDAR_PROFILE.replace("%s Left Input", "%d Left Input"),
+             None, None, None), LIDAR_REJECTED),
+        "lidar_template_oversize": (
+            (LIDAR_PROFILE.replace(
+                "%s Left Input DIF_2L_3L Capture Switch", "x" * 100),
+             None, None, None), LIDAR_REJECTED),
+        "lidar_adcs_duplicate": (
+            (LIDAR_PROFILE.replace("ADC1,ADC2,ADC3,ADC4",
+                                   "ADC1,ADC1,ADC2,ADC3"),
+             None, None, None), LIDAR_REJECTED),
+        "lidar_adcs_unknown": (
+            (LIDAR_PROFILE.replace("ADC1,ADC2,ADC3,ADC4", "ADC1,MIC2"),
+             None, None, None), LIDAR_REJECTED),
+        "lidar_adcs_empty": (
+            (LIDAR_PROFILE.replace("capture_adcs=ADC1,ADC2,ADC3,ADC4",
+                                   "capture_adcs="),
+             None, None, None), LIDAR_REJECTED),
+        "lidar_volume_out_of_range": (
+            (LIDAR_PROFILE.replace("default_volume=35", "default_volume=101"),
+             None, None, None), LIDAR_REJECTED),
+        "lidar_volume_negative": (
+            (LIDAR_PROFILE.replace("default_volume=35", "default_volume=-1"),
+             None, None, None), LIDAR_REJECTED),
+        "lidar_chirp_nan": (
+            (LIDAR_PROFILE.replace("chirp_amplitude=16384.00",
+                                   "chirp_amplitude=nan"),
+             None, None, None), LIDAR_REJECTED),
+        "lidar_chirp_out_of_range": (
+            (LIDAR_PROFILE.replace("chirp_amplitude=16384.00",
+                                   "chirp_amplitude=40000"),
+             None, None, None), LIDAR_REJECTED),
+        "lidar_chirp_not_a_number": (
+            (LIDAR_PROFILE.replace("chirp_amplitude=16384.00",
+                                   "chirp_amplitude=loud"),
+             None, None, None), LIDAR_REJECTED),
+        "lidar_control_empty": (
+            (LIDAR_PROFILE.replace("output_route_control=Output Route",
+                                   "output_route_control="),
+             None, None, None), LIDAR_REJECTED),
+        "lidar_control_oversize": (
+            (LIDAR_PROFILE.replace("output_route_control=Output Route",
+                                   "output_route_control=" + "n" * 100),
+             None, None, None), LIDAR_REJECTED),
+    }
     contract.run_profile_cases(
-        harness,
-        {"lidar": ((LIDAR_PROFILE, None, None, None), LIDAR_DEFAULT)},
-        cflags=LIDAR_FLAGS,
-        default="chain=0 flat=0 gain=6 pre=1.000 bass=0.00"
-                " lidar=0 card=0 dev=23 rate=48000 fmt=0")
+        harness, cases, cflags=LIDAR_FLAGS, default=LIDAR_REJECTED)
     print("audio_engine_lidar: Lidar profile selects the AIC32x4 layout PASS")
 
 
