@@ -240,8 +240,9 @@ read_bcb() {
         # the final permitted attempt bare `status` names the next boot's
         # fallback while this kernel is the candidate that was loaded.  The
         # cmdline suffix is the authority on what is executing; accept only
-        # that documented window -- the running slot is the higher-priority
-        # candidate with no tries and no success left -- and then treat it as
+        # that documented window -- the running slot is a candidate with no
+        # tries and no success left whose priority is at least the fallback's
+        # (higher or equal, as the -ge below checks) -- and then treat it as
         # the selected slot, which is what every candidate check below means.
         running_priority=$(printf '%s\n' "$bcb" | $BB sed -n "s/^slot_${running}_priority=//p")
         running_tries=$(printf '%s\n' "$bcb" | $BB sed -n "s/^slot_${running}_tries=//p")
