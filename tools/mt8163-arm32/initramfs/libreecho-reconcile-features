@@ -266,6 +266,36 @@ start_daemon_service()
     return 1
 }
 
+# The same redaction libreecho-init's persist_failure_log applies before a
+# record reaches /data: URLs (signed or tokenised), Wi-Fi names, the device
+# serial, MAC addresses and the user-chosen AirPlay name.
+sanitize_failure_text()
+{
+    $BB sed \
+        -e 's#http://[^ ]*#URL#g' \
+        -e 's#https://[^ ]*#URL#g' \
+        -e 's#ssid:[^ ]*#ssid:SSID#g' \
+        -e 's#ssid=[^ ]*#ssid=SSID#g' \
+        -e 's#serialno=[^ ]*#serialno=SERIAL#g' \
+        -e 's#[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]#MAC#g' \
+        -e 's/AirPlay service name is "[^"]*"/AirPlay service name is "REDACTED"/g'
+}
+
+# The last $2 bytes of $1, sanitised.  A cut through the first line could leave
+# half an identifier the redaction no longer matches (a URL without its
+# scheme), so a tail that starts mid-file drops that partial line.
+failure_log_tail()
+{
+    [ -r "$1" ] || return 0
+    size=$($BB wc -c <"$1" 2>/dev/null)
+    case "$size" in ''|*[!0-9]*) return 0 ;; esac
+    if [ "$size" -gt "$2" ]; then
+        $BB tail -c "$2" "$1" 2>/dev/null | $BB sed 1d
+    else
+        $BB cat "$1" 2>/dev/null
+    fi | sanitize_failure_text
+}
+
 preserve_failure_logs()
 {
     # Copy a failed start's evidence (init, reconcile and daemon log tails) to
@@ -277,26 +307,33 @@ preserve_failure_logs()
     # service and boot, and at most FAILURE_COPY_KEEP copies.  The device has
     # no RTC, so mtime cannot order copies from different boots: make room
     # before writing, so the copy this boot writes is never the one deleted.
+    # Like persist_failure_log, every section is sanitised and the copy is
+    # private (0600): daemon logs can carry endpoints and device identity.
     service=$1
     log_dir=$DATA_ROOT/libreecho/logs
     $BB mkdir -p "$log_dir" 2>/dev/null || return 0
     boot=$($BB cat /proc/sys/kernel/random/boot_id 2>/dev/null | $BB cut -c 1-8)
-    [ -n "$boot" ] || boot=unknown
+    case "$boot" in ''|*[!0-9a-f]*) boot=unknown ;; esac
     dest=$log_dir/libreecho-$service-start-$boot.log
     $BB ls -1dt "$log_dir"/libreecho-*-start-*.log 2>/dev/null |
         $BB grep -vxF "$dest" |
         $BB tail -n "+$FAILURE_COPY_KEEP" |
         while read -r stale; do $BB rm -f "$stale" 2>/dev/null || true; done
     tmp=$dest.tmp
-    {
-        printf 'service=%s\nboot_id=%s\n' "$service" "$boot"
-        printf '### init log (last 16 KiB)\n'
-        $BB tail -c 16384 "$LOG_FILE" 2>/dev/null
-        printf '### reconcile log (last 4 KiB)\n'
-        $BB tail -c 4096 "$FAILURE_COPY_TMP_ROOT/libreecho-$service.reconcile.log" 2>/dev/null
-        printf '### daemon log (last 8 KiB)\n'
-        $BB tail -c 8192 "$FAILURE_COPY_VAR_LOG_ROOT/libreecho-$service.log" 2>/dev/null
-    } >"$tmp" 2>/dev/null || { $BB rm -f "$tmp"; return 0; }
+    $BB rm -f "$tmp" 2>/dev/null
+    (
+        umask 077
+        {
+            printf 'service=%s\nboot_id=%s\n' "$service" "$boot"
+            printf '### init log (last 16 KiB)\n'
+            failure_log_tail "$LOG_FILE" 16384
+            printf '### reconcile log (last 4 KiB)\n'
+            failure_log_tail "$FAILURE_COPY_TMP_ROOT/libreecho-$service.reconcile.log" 4096
+            printf '### daemon log (last 8 KiB)\n'
+            failure_log_tail "$FAILURE_COPY_VAR_LOG_ROOT/libreecho-$service.log" 8192
+        } >"$tmp" 2>/dev/null
+    ) || { $BB rm -f "$tmp"; return 0; }
+    $BB chmod 0600 "$tmp" 2>/dev/null || { $BB rm -f "$tmp"; return 0; }
     $BB mv "$tmp" "$dest" 2>/dev/null || { $BB rm -f "$tmp"; return 0; }
     log "feature-reconcile-failure-log-saved:$service:$dest"
     return 0
@@ -325,6 +362,10 @@ shared_discovery_active()
     "$mdns_script" status >/dev/null 2>&1
 }
 
+# Returns 0 when the wanted voice graph is in place, 2 when only esphomed
+# failed to start (nothing else of the graph is running, so the remaining
+# features may start), and 1 when a daemon of the other graph could not be
+# stopped (it may still be answering the wake word).
 reconcile_topology()
 {
     # Transitional residue is stopped before either new topology. An absent
@@ -338,7 +379,7 @@ reconcile_topology()
         # esphomed announce action speak through the local TTS socket.
         stop_service agentd "$RUN_ROOT/libreecho/agent.sock" || return 1
         stop_service sttd "$RUN_ROOT/libreecho/stt.sock" || return 1
-        start_daemon_service esphomed || { preserve_failure_logs esphomed; return 1; }
+        start_daemon_service esphomed || { preserve_failure_logs esphomed; return 2; }
     else
         stop_service esphomed || return 1
     fi
@@ -452,7 +493,9 @@ reconcile()
     fi
     select_topology || return 1
     topology_failed=0
-    if ! reconcile_topology; then
+    reconcile_topology
+    topology_rc=$?
+    if [ "$topology_rc" -ne 0 ]; then
         # The voice topology (agentd/sttd/ttsd/esphomed) is independent of the
         # playback graph: airplayd and its engine must still come up when a
         # voice daemon misses its start window. Stopping here left the OTA
@@ -460,7 +503,26 @@ reconcile()
         # candidate back.
         topology_failed=1
         log feature-service-topology-reconcile-failed
-        log feature-services-continued-after-topology-failure
+        if [ "$topology_rc" -ne 2 ]; then
+            # A daemon of the other voice graph (esphomed, agentd, sttd or
+            # wyomingd) could not be stopped and may still be running.
+            # Starting this graph's wake word, STT or assistant next to it
+            # would make two voice graphs answer one wake word, so only the
+            # voice-independent features start.
+            remaining=
+            for feature in $persisted_features; do
+                case "$feature" in
+                    wakeword|stt|assistant)
+                        log "feature-reconcile-voice-feature-held:$feature"
+                        ;;
+                    *) remaining="${remaining:+$remaining }$feature" ;;
+                esac
+            done
+            persisted_features=$remaining
+            log feature-services-continued-without-voice-after-topology-stop-failure
+        else
+            log feature-services-continued-after-topology-failure
+        fi
     fi
     failed=$topology_failed
     for feature in $persisted_features; do
