@@ -199,8 +199,10 @@ The Thread border router is Lidar-only, because only Lidar has the EFR32 radio:
   border agent and `/etc/init.d/libreecho-threadd.init` together; one without
   the other is refused, and both are refused outside `--target lidar`.
 - The service takes the radio only when the persisted `radio` setting is
-  `thread`. `lidar-efr32 run` holds `RESET_N` high for the lifetime of the
-  border agent, because the line has no pull-up.
+  `thread`. `none` leaves it alone, and a `zigbee` value stored by an older
+  build is logged as unsupported and likewise left alone; LibreEcho does not
+  switch the stock Zigbee firmware. `lidar-efr32 run` holds `RESET_N` high for
+  the lifetime of the border agent, because the line has no pull-up.
 - otbr-agent publishes through the one Avahi/D-Bus responder that
   `/etc/init.d/libreecho-mdnsd.init` supervises. No private `dbus-daemon`,
   `avahi-daemon` or daemon config is staged: a second responder would race

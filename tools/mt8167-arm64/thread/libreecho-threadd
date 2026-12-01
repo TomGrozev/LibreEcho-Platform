@@ -10,8 +10,10 @@
 # Thread border router for the Lidar EFR32 radio.
 #
 # The per-unit radio choice is the "radio" string in the product settings file
-# (/data/libreecho/config/web-config.json): thread, zigbee or none.  This
-# service only handles thread; zigbee and none leave the radio alone.
+# (/data/libreecho/config/web-config.json): thread or none.  This service only
+# implements Thread; none leaves the radio alone.  A "zigbee" value left by an
+# older build is reported as unsupported and also leaves the radio alone:
+# LibreEcho does not switch the stock Zigbee firmware.
 #
 # The RCP GBL is an owner-local payload with no home in an image: it is read
 # from /data/libreecho/firmware/lidar-ot-rcp.gbl and is never packaged.  If it
@@ -49,6 +51,8 @@ radio_choice() {
         choice=$(sed -n 's/.*"radio"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' \
             "$CONFIG" 2>/dev/null | sed -n '1p')
     fi
+    # zigbee is kept distinct here so the start path can say that it is
+    # unsupported instead of silently treating it like none.
     case "$choice" in
         thread|zigbee|none) printf '%s\n' "$choice" ;;
         *) printf 'none\n' ;;
@@ -179,7 +183,17 @@ ensure_discovery() {
 start_service() {
     is_running && { echo "already running"; return 0; }
     choice=$(radio_choice)
-    [ "$choice" = thread ] || { log "radio choice is $choice"; echo "radio choice is $choice"; return 0; }
+    case "$choice" in
+        thread) ;;
+        zigbee)
+            log "zigbee is unsupported; leaving the EFR32 alone"
+            echo "radio choice zigbee is unsupported; leaving the EFR32 alone"
+            return 0 ;;
+        *)
+            log "radio choice is $choice"
+            echo "radio choice is $choice"
+            return 0 ;;
+    esac
     [ -x "$DAEMON" ] || { log "otbr-agent is not on this image"; return 0; }
     mkdir -p "$STATE" "$(dirname "$PIDFILE")" "$(dirname "$LOGFILE")"
     chmod 700 "$STATE"
