@@ -342,22 +342,22 @@ class LidarWorkerRadioPathTests(unittest.TestCase):
             no_hook = run()
             self.assertEqual(no_hook.stdout.strip(), "rc=1", no_hook.stderr)
 
-    def test_wifi_profile_repair_adds_bgscan_only_for_lidar(self) -> None:
+    def test_wifi_profile_repair_adds_bgscan(self) -> None:
         wifi = WIFI.read_text()
+        hook = HOOKS / "wifi-profile-repair"
+        # The hook is staged only into the Lidar image, so it must not gate
+        # itself on the target descriptor.
+        self.assertNotIn("TARGET_FILE", hook.read_text())
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "target").write_text("target_id=lidar\n")
-            (root / "other").write_text("target_id=radar_puffin\n")
             profile = root / "profile"
             profile.write_text("network={\n    ssid=test\n}\n")
             hooks = root / "hooks"
             hooks.mkdir()
-            (hooks / "wifi-profile-repair").write_text(
-                (HOOKS / "wifi-profile-repair").read_text())
+            (hooks / "wifi-profile-repair").write_text(hook.read_text())
             script = (
                 "BB=\n"
                 "CONF=" + shlex.quote(str(profile)) + "\n"
-                "WIFI_TARGET=" + shlex.quote(str(root / "target")) + "\n"
                 "LE_HOOK_DIR=" + shlex.quote(str(hooks)) + "\n"
                 "log() { printf 'log:%s\\n' \"$1\"; }\n"
                 + function(wifi, "le_hook()")
@@ -371,11 +371,6 @@ class LidarWorkerRadioPathTests(unittest.TestCase):
                                     capture_output=True, text=True)
             self.assertEqual(second.returncode, 0, second.stderr)
             self.assertEqual(profile.read_text().count("bgscan="), 1)
-            # The repair is Lidar-only even when the hook is present.
-            (root / "target").write_text("target_id=radar_puffin\n")
-            profile.write_text("network={\n    ssid=test\n}\n")
-            subprocess.run(["sh", "-c", script], capture_output=True, text=True)
-            self.assertNotIn("bgscan", profile.read_text())
 
 
 class HookStagingTests(unittest.TestCase):
