@@ -3192,6 +3192,54 @@ start_feature_service_if_enabled
         self.assertIn("/proc/sys/kernel/hostname", init_script)
         self.assertIn('log "hostname-set:$hostname:$hostname_source"', init_script)
 
+    def test_boot_hostname_runs_every_source_as_shipped(self) -> None:
+        """#394: run set_boot_hostname itself; an unreadable serial names it libreecho."""
+        busybox = shutil.which("busybox")
+        if busybox is None:
+            self.skipTest("busybox is required to run the init hostname function")
+        init_script = (TOOLS_DIR / "initramfs/libreecho-init").read_text()
+        start = init_script.index("\nset_boot_hostname()\n{\n") + 1
+        end = init_script.index("\n}\n", start) + len("\n}\n")
+        function = init_script[start:end]
+        paths = ("/data/libreecho/config/web-config.json", "/proc/idme/serial",
+                 "/proc/sys/kernel/hostname")
+        for path in paths:
+            self.assertEqual(function.count(path), 1, path)
+        cases = (
+            # name, serial file content (None: unreadable), persisted config,
+            # expected hostname, expected source
+            ("serial", "G0X0AB12CD34WXYZ\n", None, "LibreEcho-WXYZ", "default"),
+            ("unreadable", None, None, "libreecho", "fallback"),
+            ("short", "ab\n", None, "libreecho", "fallback"),
+            ("persisted", None,
+             '{\n  "hostname": "Kitchen",\n  "hostname_persisted": true\n}\n',
+             "Kitchen", "persisted"),
+        )
+        for name, serial, config, expected, source in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                config_path, serial_path, hostname_path = (
+                    root / "web-config.json", root / "serial", root / "hostname")
+                if serial is not None:
+                    serial_path.write_text(serial)
+                if config is not None:
+                    config_path.write_text(config)
+                body = function
+                for path, replacement in zip(paths, (config_path, serial_path, hostname_path)):
+                    body = body.replace(path, str(replacement))
+                log_path = root / "log"
+                script = (f"BB={busybox}\n"
+                          f"log() {{ printf '%s\\n' \"$*\" >> {log_path}; }}\n"
+                          f"{body}set_boot_hostname\n")
+                result = subprocess.run([busybox, "sh", "-c", script], text=True,
+                                        capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(hostname_path.read_text(), expected + "\n")
+                log = log_path.read_text()
+                self.assertIn(f"hostname-set:{expected}:{source}\n", log)
+                self.assertEqual("hostname-idme-serial-unavailable" in log,
+                                 source == "fallback")
+
     def test_wifi_configuration_uses_persistent_secret_store(self) -> None:
         init_script = (TOOLS_DIR / "initramfs/libreecho-init").read_text()
         self.assertIn(
