@@ -37,6 +37,7 @@ VERIFICATION=none
 SELECTED_LAYOUT=none
 STATUS_STATE=starting
 STATUS_ERROR=none
+DIAGNOSTICS=
 
 write_status()
 {
@@ -51,6 +52,7 @@ write_status()
         printf 'source_layout=%s\n' "$SELECTED_LAYOUT"
         printf 'force_requested=%s\n' "$FORCE_REQUESTED"
         printf 'error=%s\n' "$STATUS_ERROR"
+        [ -z "$DIAGNOSTICS" ] || printf 'diagnostics=%s\n' "$DIAGNOSTICS"
     } > "$status_temp"
     chmod 0600 "$status_temp"
     mv "$status_temp" "$STATUS_PATH"
@@ -191,28 +193,29 @@ layout_is_safe()
 
 forced_file_is_compatible()
 {
+    COMPAT_REASON=
     forced_source=$1
     forced_target=$2
-    [ -f "$forced_source" ] && [ ! -L "$forced_source" ] || return 1
+    [ -f "$forced_source" ] && [ ! -L "$forced_source" ] || { COMPAT_REASON=missing; return 1; }
     forced_size=$(stat -c %s "$forced_source")
     case "$forced_target" in
         ROMv2_lm_patch_1_0_hdr.bin)
-            [ "$forced_size" -ge 28 ] && [ "$forced_size" -le 16777216 ] || return 1
+            [ "$forced_size" -ge 28 ] && [ "$forced_size" -le 16777216 ] || { COMPAT_REASON=size-out-of-range; return 1; }
             forced_meta=$(dd if="$forced_source" bs=1 skip=22 count=6 2>/dev/null | od -An -tx1 | tr -d ' \n')
-            [ "$forced_meta" = 8a0022000600 ] || return 1
+            [ "$forced_meta" = 8a0022000600 ] || { COMPAT_REASON=header-mismatch; return 1; }
             ;;
         ROMv2_lm_patch_1_1_hdr.bin)
-            [ "$forced_size" -ge 28 ] && [ "$forced_size" -le 16777216 ] || return 1
+            [ "$forced_size" -ge 28 ] && [ "$forced_size" -le 16777216 ] || { COMPAT_REASON=size-out-of-range; return 1; }
             forced_meta=$(dd if="$forced_source" bs=1 skip=22 count=6 2>/dev/null | od -An -tx1 | tr -d ' \n')
-            [ "$forced_meta" = 8a0021000ef0 ] || return 1
+            [ "$forced_meta" = 8a0021000ef0 ] || { COMPAT_REASON=header-mismatch; return 1; }
             ;;
         WIFI_RAM_CODE_8163)
-            [ "$forced_size" -ge 1 ] && [ "$forced_size" -le 16777216 ] || return 1
+            [ "$forced_size" -ge 1 ] && [ "$forced_size" -le 16777216 ] || { COMPAT_REASON=size-out-of-range; return 1; }
             ;;
         WMT_SOC.cfg)
-            [ "$forced_size" -ge 1 ] && [ "$forced_size" -le 65536 ] || return 1
+            [ "$forced_size" -ge 1 ] && [ "$forced_size" -le 65536 ] || { COMPAT_REASON=size-out-of-range; return 1; }
             ;;
-        *) return 1 ;;
+        *) COMPAT_REASON=unexpected-target; return 1 ;;
     esac
     return 0
 }
@@ -261,6 +264,30 @@ try_shipped_specs()
     done
     [ "$found_shipped" -eq 1 ] || fail VENDOR_IMPORT_SPEC_MISSING
     return 1
+}
+
+# Record, for the failure status, why each firmware layout was not usable.
+# Names and check results only; never any vendor bytes.
+diagnose_layouts()
+{
+    DIAGNOSTICS=
+    for diag_layout in $SOURCE_LAYOUTS; do
+        if layout_is_safe "$diag_layout"; then diag_rc=0; else diag_rc=$?; fi
+        case "$diag_rc" in
+            0) diag_reason=
+               while IFS='|' read -r diag_hash diag_size diag_source diag_target; do
+                   [ -n "$diag_hash" ] || continue
+                   if ! forced_file_is_compatible "$SOURCE_ROOT/$diag_layout/$diag_target" "$diag_target"; then
+                       diag_reason=$COMPAT_REASON-$diag_target
+                       break
+                   fi
+               done < "$SPEC"
+               [ -n "$diag_reason" ] || diag_reason=incompatible ;;
+            2) diag_reason=symlink ;;
+            *) diag_reason=no-directory ;;
+        esac
+        DIAGNOSTICS=${DIAGNOSTICS:+$DIAGNOSTICS,}$diag_layout:$diag_reason
+    done
 }
 
 select_source_layout()
@@ -330,7 +357,8 @@ select_source_layout()
     if [ "$enrolled_present" -eq 1 ]; then
         fail VENDOR_IMPORT_ENROLLED_SET_MISMATCH
     fi
-    fail VENDOR_IMPORT_NO_HASH_PINNED_SET
+    diagnose_layouts
+    fail VENDOR_IMPORT_NO_COMPATIBLE_SET
 }
 
 verify_assets()

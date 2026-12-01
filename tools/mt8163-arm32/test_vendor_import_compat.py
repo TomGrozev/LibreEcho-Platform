@@ -188,8 +188,8 @@ class VendorImporterCompatTests(unittest.TestCase):
 
             result, _, status = self.run_importer(root, source, spec_dir=spec_dir)
             self.assertEqual(result.returncode, 2)
-            self.assertIn("VENDOR_IMPORT_NO_HASH_PINNED_SET", result.stderr)
-            self.assertIn("error=VENDOR_IMPORT_NO_HASH_PINNED_SET\n", status.read_text())
+            self.assertIn("VENDOR_IMPORT_NO_COMPATIBLE_SET", result.stderr)
+            self.assertIn("error=VENDOR_IMPORT_NO_COMPATIBLE_SET\n", status.read_text())
 
     def test_safe_structurally_compatible_unknown_set_is_imported(self) -> None:
         """An uncatalogued stock revision is the owner's firmware: import it."""
@@ -221,9 +221,37 @@ class VendorImporterCompatTests(unittest.TestCase):
             result, _, status = self.run_importer(root, source)
             self.assertEqual(result.returncode, 2)
             self.assertNotIn("VENDOR_IMPORT_UNKNOWN_COMPATIBLE_SET", result.stderr)
-            self.assertIn("VENDOR_IMPORT_NO_HASH_PINNED_SET", result.stderr)
-            self.assertIn("error=VENDOR_IMPORT_NO_HASH_PINNED_SET\n", status.read_text())
+            self.assertIn("VENDOR_IMPORT_NO_COMPATIBLE_SET", result.stderr)
+            status_text = status.read_text()
+            self.assertIn("error=VENDOR_IMPORT_NO_COMPATIBLE_SET\n", status_text)
+            self.assertNotIn("NO_HASH_PINNED_SET", status_text)
+            # The failed check is recorded per layout: names and reasons only.
+            self.assertIn(
+                "diagnostics=etc/firmware:no-directory,vendor/firmware:no-directory,"
+                "system/vendor/firmware:header-mismatch-ROMv2_lm_patch_1_0_hdr.bin,"
+                "system/etc/firmware:no-directory\n",
+                status_text,
+            )
 
+    def test_oversized_wmt_cfg_and_missing_file_are_diagnosed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "system-a"
+            payloads = unknown_payloads()
+            payloads["WMT_SOC.cfg"] = b"x" * 65537
+            write_payloads(source, payloads)
+            result, _, status = self.run_importer(root, source)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(
+                "system/vendor/firmware:size-out-of-range-WMT_SOC.cfg",
+                status.read_text(),
+            )
+            (source / "system/vendor/firmware/WIFI_RAM_CODE_8163").unlink()
+            result, _, status = self.run_importer(root, source)
+            self.assertIn(
+                "system/vendor/firmware:missing-WIFI_RAM_CODE_8163",
+                status.read_text(),
+            )
 
     def test_damaged_enrolment_copy_is_rejected_before_commit(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
