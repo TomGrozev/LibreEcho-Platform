@@ -419,8 +419,20 @@ def scenario_source_contract():
     for exit_point in ("output arm failed", "unavailable: %s", "playback start failed"):
         at = block.index(exit_point)
         assert "g_output_start_due_ns = 0;" in block[at:at + 400], f"{exit_point} must clear the start time"
-    assert block.count("continue;") == 3, "a new exit from the start path must clear the start time"
-    assert block.count("g_output_start_due_ns = 0;") == 3 + 1  # three failures + the success path
+    # The start path compiles two alternative opens (a Lidar-only arm and the
+    # shared arm), so counting one code path no longer works: every exit must
+    # be preceded by a clear since the previous exit, and the success path
+    # clears too.
+    exits = block.count("continue;")
+    assert exits >= 3, "the start path lost a failure exit"
+    assert block.count("g_output_start_due_ns = 0;") == exits + 1, \
+        "each exit from the start path clears the start time, and so does the success path"
+    previous_exit = 0
+    for at in range(len(block)):
+        if block.startswith("continue;", at):
+            assert "g_output_start_due_ns = 0;" in block[previous_exit:at], \
+                "a new exit from the start path must clear the start time"
+            previous_exit = at + len("continue;")
     assert "g_output_start_due_ns = 0;\n\t\tairplay_delay_publish(pcm, sources);" in loop[start:]
     top = loop.index("while (!stopping) {")
     assert "g_output_start_due_ns = 0;\n\t\tairplay_delay_publish(NULL, sources);\n\t\tif (poll_sources_ex" \
