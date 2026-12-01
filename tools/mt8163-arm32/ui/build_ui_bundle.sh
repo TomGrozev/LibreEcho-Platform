@@ -14,6 +14,10 @@ set -euo pipefail
 
 UI_SOURCE=${1:-${LIBREECHO_UI_SRC:-}}
 OUTPUT=${2:-}
+# The image target selects the UI's per-target sources.  The Makefile would
+# otherwise default to radar_puffin, so a non-radar target would compile
+# the wrong target's adapters and share its component-cache entry.
+UI_TARGET=${LIBREECHO_TARGET:-radar_puffin}
 MAKE_BIN=${MAKE:-make}
 CROSS_COMPILE=${LIBREECHO_UI_CROSS_COMPILE:-/usr/bin/arm-linux-gnueabihf-}
 CC_BIN=${LIBREECHO_UI_CC:-gcc}
@@ -422,6 +426,7 @@ export CPPFLAGS="-I$OPUS_ROOT/include/opus -I$OPUS_ROOT/include -I$MBEDTLS_ROOT/
     WEB_TLS_LIBS="$TLS_LIBS" RADIOD_TLS_LIBS="$TLS_LIBS" \
     RADIOD_OPUS_PREFIX="$OPUS_ROOT" RADIOD_OPUS_LIBS="$OPUS_LIBS" \
     ESPHOMED_NOISE=1 ESPHOMED_TLS_LIBS="$TLS_LIBS" \
+    TARGET="$UI_TARGET" \
     release
 
 # A build that selected src/tls_stub.c (LE_TLS_AVAILABLE=0) or that failed to
@@ -444,6 +449,7 @@ env LD_LIBRARY_PATH="$MUSL_NATIVE_LIB" \
     CROSS_COMPILE= CC="$MUSL_CC --sysroot=$MUSL_SYSROOT" \
     CFLAGS="-Os -ffunction-sections -fdata-sections" \
     LDFLAGS="-Wl,--gc-sections" \
+    TARGET="$UI_TARGET" \
     build/libreecho-sttd-wyoming build/libreecho-ttsd-wyoming
 
 for binary in \
@@ -583,6 +589,7 @@ fi
 
 {
     printf 'schema=1\n'
+    printf 'target=%s\n' "$UI_TARGET"
     printf 'source_commit=%s\n' "$ui_commit"
     printf 'ui_ota_adapter_sha256=%s\n' "$ui_ota_adapter_sha256"
     printf 'source_diff_sha256=%s\n' "$ui_diff_sha256"

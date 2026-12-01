@@ -17,6 +17,18 @@ class WebStatusTests(FailurePolicyTests):
         self.assertLess(source.index('ota_v3_health.py'), source.index('"$MAKE_BIN" -C "$UI_SOURCE" clean'))
         self.assertIn('ui_ota_adapter_sha256', source)
 
+    def test_ui_build_selects_the_image_target(self):
+        # The UI Makefile defaults TARGET to radar_puffin, so without the
+        # caller's target a non-radar target compiles radar's adapters and both
+        # share one component-cache identity.
+        source = (TOOLS / 'ui/build_ui_bundle.sh').read_text()
+        target = 'TARGET="$UI_TARGET"'
+        self.assertIn('UI_TARGET=${LIBREECHO_TARGET:-radar_puffin}', source)
+        self.assertEqual(source.count(target), 2)
+        self.assertIn("printf 'target=%s\\n' \"$UI_TARGET\"", source)
+        release = source[source.index('"$MAKE_BIN" -C "$UI_SOURCE" \\'):]
+        self.assertLess(release.index(target), release.index('release'))
+
     def test_manifest_source_identity_is_the_callers_unmodified_checkout(self):
         # Product pins source_diff_sha256 to the hash of the checkout it passed
         # in (build_recovery_image --expected-ui-diff-sha256). The OTA health
