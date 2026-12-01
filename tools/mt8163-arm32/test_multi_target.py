@@ -537,9 +537,10 @@ class RadarTreeDiffTests(unittest.TestCase):
     # Re-reviewed again for 0.14.6 (Platform #322): Home Assistant voice mode
     # keeps ttsd, so reminders and the announce action can speak.
     # Re-reviewed for 0.15.0 and 0.14.7 (Lidar port #394): a failed voice topology no
-    # longer stops the persisted features, and start-failure copies on /data
-    # are capped.
-    PINNED_COMMIT = {'usr/local/sbin/libreecho-reconcile-features': '7412f21124521dc0487dbc7bcd0bfa5e04182b56'}
+    # longer stops the persisted features (a failed stop of the other voice
+    # graph holds wakeword/stt/assistant), and start-failure copies on /data
+    # are capped, private and sanitised.
+    PINNED_COMMIT = {'usr/local/sbin/libreecho-reconcile-features': 'fe0dfd8130174b564c18313111013b55ced168c8'}
 
     @staticmethod
     def tree(stage):
