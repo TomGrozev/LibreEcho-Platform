@@ -232,6 +232,15 @@ the master (smoothed the same way), media, AirPlay, Sendspin and the alarm
 bus keep the master, a master of `0` still mutes everything, and the loudness
 preset follows the reply level while a reply plays. Absent or malformed means
 replies follow the master.
+An optional `/run/libreecho-audio/duck.volume`, in the same `0..100` form,
+is the owner's residual media level under higher-priority audio: media,
+AirPlay and Sendspin under the system, announcement or alarm bus take that
+amplitude percentage instead of the compiled `MEDIA_DUCK_Q15` (~25 %); the
+alarm still mutes them. Absent or malformed means the compiled default.
+While `duck.volume` exists, a fresh `duck.hold` (a regular file esphomed
+re-touches about once a second while a Home Assistant voice turn listens or
+thinks, and removes at playback or turn end) ducks media with no priority
+audio playing; a hold older than 3 s, or dated in the future, is ignored.
 The first AirPlay period waits for matching marker/callback/ack identity;
 replacement callbacks retain the last valid gain temporarily without
 re-holding audio, then fail closed on prolonged ack loss. Generic media and
