@@ -289,6 +289,10 @@ no new bootstrap client is implied.
 Operator-authorized downgrade/reinstall is permitted only through explicit
 `libreecho-update install PACKAGE` or `libreecho-update-fetch install`. Signature,
 target, and whole-generation checks still apply; there is no monotonic sequence.
+A v3 `install PACKAGE` whose generation was never assembled (for example a manual
+upload of a build the device never fetched) fails `ERROR:generation_not_assembled`.
+That is not a signature failure; `generation_manifest_mismatch` is reserved for an
+assembled generation whose `target.manifest` differs from the package.
 `check` and watcher-only `auto-install` suppress a candidate whose signed
 `release` equals the authenticated current or previous target's release, or whose
 `transaction_id` equals the retained schema-3 `rolled-back` marker. Rollback

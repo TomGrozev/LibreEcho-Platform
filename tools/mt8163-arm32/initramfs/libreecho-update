@@ -592,7 +592,9 @@ install_package()
     if [ "$OTA_FORMAT" = v3 ]; then
         tx=$(manifest_value transaction_id)
         generation="${GENERATIONS:-/data/libreecho/generations}/$tx"
-        [ -f "$generation/target.manifest" ] && [ ! -L "$generation/target.manifest" ] || die generation_manifest_mismatch
+        # No generation yet means the feature payloads were never fetched for
+        # this build (a manual upload); that is not a manifest mismatch.
+        [ -f "$generation/target.manifest" ] && [ ! -L "$generation/target.manifest" ] || die generation_not_assembled
         [ "$(sha256sum "$generation/target.manifest" | $BB awk '{print $1}')" = "$(sha256sum "$STAGING/manifest" | $BB awk '{print $1}')" ] || die generation_manifest_mismatch
         # The install lock and authenticated candidate identity transfer ownership
         # before fallible tree verification and boot-control probing. Unverified
