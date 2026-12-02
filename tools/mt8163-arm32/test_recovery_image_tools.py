@@ -1422,10 +1422,16 @@ class SourceTests(unittest.TestCase):
         source = engine.read_text()
         self.assertIn("#define PERIOD_SIZE 2048U", source)
         self.assertIn(".start_threshold = 1U", source)
-        # The first period is queued after amp power-up and before unmute, on
-        # both the legacy path and the Sendspin-accounted path.
+        # DMA starts after amp power-up and before unmute on every path. A
+        # start for local audio queues a silent lead-in first (Platform#325),
+        # so its unmute follows the lead-in write; AirPlay and Sendspin starts
+        # queue the first period before the later, non-lead unmute.
         power_amp = source.index("power_output_controls(card)")
-        unmute = source.index("unmute_output_controls(card)")
+        lead_write = source.index("pcm_writei(pcm, output_lead_silence,")
+        lead_unmute = source.index("unmute_output_controls(card)")
+        self.assertLess(power_amp, lead_write)
+        self.assertLess(lead_write, lead_unmute)
+        unmute = source.rindex("unmute_output_controls(card)")
         for first_write_call in ("started = write_period(pcm, output, &reference,",
                                  "started = sendspin_write_and_account("):
             first_write = source.index(first_write_call)
