@@ -77,6 +77,18 @@
 #define AMP_SETTLE_US 30000U
 /* Poll slice of the bounded end-of-session drain; see drain_output_pcm(). */
 #define OUTPUT_DRAIN_SLICE_US 5000U
+/*
+ * Silent lead-in queued ahead of the first period when an output starts for
+ * local audio (a cue from idle).  The DMA starts with the first write, but the
+ * DAC mute is released only after the codec verify and the unmute ioctl, and
+ * the loop then spends about 35 ms (visualizer, FIFO tick) before it can queue
+ * a cue's sub-period remainder.  A cue of one period plus a short tail lost
+ * its last ~15 ms because that remainder reached a ring that had already run
+ * dry (pcm_writei failed, the DAC was muted), and the cut-off left a stale
+ * burst of the cue's end that replayed at the next start.  The lead gives the
+ * ring 21 ms of runway and has the DAC unmuted before the cue's first sample.
+ */
+#define OUTPUT_CUE_LEAD_FRAMES 1024U
 #define SOURCE_COUNT 5U
 #define SOURCE_IDLE_PERIODS 8U
 #define AIRPLAY_ACK_GRACE_READS 24U
@@ -3030,6 +3042,21 @@ static void drain_output_pcm(struct pcm *pcm)
 	}
 }
 
+/* All-zero frames for the cue lead-in, large enough for either sample format. */
+static const int32_t output_lead_silence[OUTPUT_CUE_LEAD_FRAMES * OUTPUT_CHANNELS];
+
+/* Local audio (cues, announcements, alarms, media FIFO) gets the silent
+ * lead-in.  AirPlay and Sendspin start exactly at the first period: the
+ * AirPlay delay model and the Sendspin timing model count frames from the DMA
+ * start, so a lead would shift them. */
+static int cue_lead_wanted(const struct source_bus *sources, const char *root)
+{
+	return !g_sendspin.have_generation && !sendspin_live(&g_sendspin) &&
+	       !sendspin_held(&g_sendspin) &&
+	       !source_period_ready(&sources[SOURCE_AIRPLAY]) &&
+	       !airplay_is_active(root);
+}
+
 static int run_engine(const char *root, unsigned int card, unsigned int device)
 {
 	struct pcm_config config = {
@@ -3256,6 +3283,7 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 		}
 		/* The codec stays at its safe fixed reference; software owns gain. */
 		int playback_start_failed = 0;
+		int lead_used = 0;
 		SENDSPIN_TRACE("s-opened");
 		airplay_delay_publish(NULL, sources);
 
@@ -3275,9 +3303,25 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 			if (!playback_start_failed) {
 				/* Queue the first period only after amp settle.  The PCM starts
 				 * muted, and unmute follows this write. */
-				int started;
+				int started = 0;
+				int unmuted = 0;
 
-				if (g_sendspin.have_generation)
+				if (cue_lead_wanted(sources, root)) {
+					/* Silence runs the DMA while the codec is verified
+					 * and the DAC unmuted; the cue follows, whole. */
+					lead_used = 1;
+					if (pcm_writei(pcm, output_lead_silence,
+						       OUTPUT_CUE_LEAD_FRAMES) !=
+					    (int)OUTPUT_CUE_LEAD_FRAMES ||
+					    verify_codec_reference(card) < 0 ||
+					    unmute_output_controls(card) < 0)
+						started = -1;
+					unmuted = 1;
+					SENDSPIN_TRACE("s-lead");
+				}
+				if (started < 0)
+					started = -1;
+				else if (g_sendspin.have_generation)
 					started = sendspin_write_and_account(
 						&g_sendspin, pcm, output, PERIOD_SIZE,
 						g_sendspin.stage_frames,
@@ -3287,8 +3331,9 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 					started = write_period(pcm, output, &reference,
 							       first_activity);
 				SENDSPIN_TRACE("s-written");
-				if (started < 0 || verify_codec_reference(card) < 0 ||
-				    unmute_output_controls(card) < 0)
+				if (started < 0 ||
+				    (!unmuted && (verify_codec_reference(card) < 0 ||
+						  unmute_output_controls(card) < 0)))
 					playback_start_failed = 1;
 				SENDSPIN_TRACE("s-unmuted");
 			}
@@ -3310,7 +3355,10 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 		consume_period(sources);
 		g_output_start_due_ns = 0;
 		airplay_delay_publish(pcm, sources);
-		output_start_measured(start_began_ns);
+		/* The lead is queued ahead of the first period: it would skew the
+		 * measured start of the AirPlay delay model, which never has one. */
+		if (!lead_used)
+			output_start_measured(start_began_ns);
 
 		while (!stopping && sources_active(sources)) {
 			/* A live Sendspin generation paces every period itself
