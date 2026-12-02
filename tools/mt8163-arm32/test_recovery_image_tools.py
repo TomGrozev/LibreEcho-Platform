@@ -2198,7 +2198,22 @@ class PolicyTests(unittest.TestCase):
         valid_web = "\n".join((
             "STARTUP_READY=${STARTUP_READY:-/run/libreecho/startup-ready}",
             "STARTUP_READY_TIMEOUT_TICKS=${STARTUP_READY_TIMEOUT_TICKS:-600}",
+            "STARTUP_READY_SLOW_DELAY=${STARTUP_READY_SLOW_DELAY:-1}",
             "BT_READY_PATH=${BT_READY_PATH:-/run/libreecho/bluetooth-ready}",
+            "ESPHOMED_PIDFILE=${LIBREECHO_ESPHOMED_PIDFILE:-/var/run/libreecho-esphomed.pid}",
+            "ESPHOME_STATUS_FILE=${LIBREECHO_ESPHOME_STATUS_FILE:-/run/libreecho/esphome-status.json}",
+            "ESPHOMED_DAEMON=${LIBREECHO_ESPHOMED_DAEMON:-/usr/local/sbin/libreecho-esphomed}",
+            "ESPHOME_PORT=${LIBREECHO_ESPHOME_PORT:-6053}",
+            "SOCKET_DIR=${SOCKET_DIR:-/run/libreecho}",
+            "integration_state() {",
+            "    bit=$1",
+            "    default=$2",
+            "    integrations=",
+            "    case \"$integrations\" in",
+            "        ''|*[!0-9]*) printf '%s\\n' \"$default\" ;;",
+            "        *) printf 'disabled\\n' ;;",
+            "    esac",
+            "}",
             "bluetooth_integration_state() {",
             "    printf 'disabled\\n'",
             "}",
@@ -2209,30 +2224,55 @@ class PolicyTests(unittest.TestCase):
             "        *) return 1 ;;",
             "    esac",
             "}",
-            "airplay_integration_state() {",
-            "    printf 'disabled\\n'",
+            "feature_policy() {",
+            "    :",
+            "}",
+            "service_alive() {",
+            "    pidfile=\"/var/run/libreecho-$1.pid\"",
+            "    [ -s \"$pidfile\" ] || return 1",
+            "    pid=$(sed -n '1p' \"$pidfile\")",
+            "    case \"$pid\" in *[!0-9]*|'') return 1 ;; esac",
+            "    kill -0 \"$pid\" 2>/dev/null",
+            "}",
+            "esphome_service_ready() {",
+            "    \"$ESPHOMED_DAEMON\" --health-check \"$ESPHOMED_PIDFILE\" \"$ESPHOME_STATUS_FILE\" \\",
+            "        \"$ESPHOME_PORT\" \"$ESPHOMED_DAEMON\" ready",
             "}",
             "startup_services_ready() {",
             "    for socket in network audio mic led; do",
-            '        [ -S "/run/libreecho/$socket.sock" ] || return 1',
+            '        [ -S "$SOCKET_DIR/$socket.sock" ] || return 1',
             "    done",
-            "    case \"$(airplay_integration_state)\" in",
+            "    case \"$(integration_state 16 enabled)\" in",
             "        disabled) ;;",
             "        enabled)",
-            "            pidfile=/var/run/libreecho-airplayd.pid",
-            '            [ -S /run/libreecho/airplay.sock ] || return 1',
+            "            service_alive airplayd || return 1",
+            '            [ -S "$SOCKET_DIR/airplay.sock" ] || return 1',
             "            ;;",
             "        *) return 1 ;;",
             "    esac",
+            "    if [ \"$(feature_policy)\" = community-noncommercial ]; then",
+            "        service_alive waked || return 1",
+            '        [ -S "$SOCKET_DIR/wakeword.sock" ] || return 1',
+            "    fi",
             "    case \"$(bluetooth_integration_state)\" in",
             "        disabled) ;;",
             "        enabled)",
-            "            [ -s /var/run/libreecho-btd.pid ] || return 1",
-            "            [ -S /run/libreecho/bluetooth.sock ] || return 1",
+            "            service_alive btd || return 1",
+            '            [ -S "$SOCKET_DIR/bluetooth.sock" ] || return 1',
             "            bluetooth_ready || return 1",
             "            ;;",
             "        *) return 1 ;;",
             "    esac",
+            "    if [ \"$(integration_state 1 disabled)\" = enabled ]; then",
+            "        esphome_service_ready",
+            "    else",
+            "        for service in sttd ttsd agentd; do",
+            '            service_alive "$service" || return 1',
+            "        done",
+            "        for socket in stt tts agent; do",
+            '            [ -S "$SOCKET_DIR/$socket.sock" ] || return 1',
+            "        done",
+            "    fi",
             "}",
             "mark_startup_ready() {",
             "    count=0",
@@ -2243,9 +2283,12 @@ class PolicyTests(unittest.TestCase):
             '            mv -f "$tmp" "$STARTUP_READY"',
             "            return 0",
             "        fi",
-            "        sleep 0.1",
-            "        count=$((count + 1))",
-            '        [ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ] || count=0',
+            '        if [ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ]; then',
+            "            count=$((count + 1))",
+            "            sleep 0.1",
+            "        else",
+            '            sleep "$STARTUP_READY_SLOW_DELAY"',
+            "        fi",
             "    done",
             "}",
             "start_service() { :; }",
@@ -2339,13 +2382,21 @@ class PolicyTests(unittest.TestCase):
 
             builder.validate_ui_startup_contract(bundle)
 
+            poll_block = (
+                '        if [ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ]; then\n'
+                "            count=$((count + 1))\n"
+                "            sleep 0.1\n"
+                "        else\n"
+                '            sleep "$STARTUP_READY_SLOW_DELAY"\n'
+                "        fi\n"
+            )
+            self.assertIn(poll_block, valid_web)
             one_shot_web = valid_web
             for marker in (
                 "STARTUP_READY_TIMEOUT_TICKS=${STARTUP_READY_TIMEOUT_TICKS:-600}\n",
+                "STARTUP_READY_SLOW_DELAY=${STARTUP_READY_SLOW_DELAY:-1}\n",
                 "    while :; do\n",
-                "        sleep 0.1\n",
-                "        count=$((count + 1))\n",
-                '        [ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ] || count=0\n',
+                poll_block,
             ):
                 one_shot_web = one_shot_web.replace(marker, "")
             loop_done = one_shot_web.rfind("    done\n")
@@ -2354,6 +2405,47 @@ class PolicyTests(unittest.TestCase):
             web.write_text(one_shot_web)
             with self.assertRaisesRegex(SystemExit, "STARTUP_READY_TIMEOUT_TICKS"):
                 builder.validate_ui_startup_contract(bundle)
+            web.write_text(valid_web)
+
+            # Earlier gate shapes are refused: the 5 s exponential backoff
+            # (late startup marker), ten probes a second forever (no slow
+            # phase), and an integrations-mask fallback that reads AirPlay
+            # as disabled (gate opens without airplayd).
+            backoff_web = valid_web.replace(
+                "STARTUP_READY_TIMEOUT_TICKS=${STARTUP_READY_TIMEOUT_TICKS:-600}\n"
+                "STARTUP_READY_SLOW_DELAY=${STARTUP_READY_SLOW_DELAY:-1}\n",
+                "STARTUP_READY_MAX_DELAY=${STARTUP_READY_MAX_DELAY:-5}\n",
+            ).replace("    count=0\n", "    delay=1\n").replace(
+                poll_block,
+                '        sleep "$delay"\n'
+                "        delay=$((delay * 2))\n"
+                '        [ "$delay" -le "$STARTUP_READY_MAX_DELAY" ] || delay=$STARTUP_READY_MAX_DELAY\n',
+            )
+            self.assertNotEqual(backoff_web, valid_web)
+            web.write_text(backoff_web)
+            with self.assertRaisesRegex(SystemExit, "STARTUP_READY_TIMEOUT_TICKS"):
+                builder.validate_ui_startup_contract(bundle)
+            forever_web = valid_web.replace(
+                "STARTUP_READY_SLOW_DELAY=${STARTUP_READY_SLOW_DELAY:-1}\n", ""
+            ).replace(
+                poll_block,
+                "        sleep 0.1\n"
+                "        count=$((count + 1))\n"
+                '        [ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ] || count=0\n',
+            )
+            self.assertNotEqual(forever_web, valid_web)
+            web.write_text(forever_web)
+            with self.assertRaisesRegex(SystemExit, "STARTUP_READY_SLOW_DELAY"):
+                builder.validate_ui_startup_contract(bundle)
+            for old, new in (
+                ('case "$(integration_state 16 enabled)" in',
+                 'case "$(integration_state 16)" in'),
+                ("printf '%s\\n' \"$default\" ;;", "printf '%s\\n' disabled ;;"),
+            ):
+                self.assertIn(old, valid_web)
+                web.write_text(valid_web.replace(old, new))
+                with self.assertRaisesRegex(SystemExit, "startup contract missing"):
+                    builder.validate_ui_startup_contract(bundle)
             web.write_text(valid_web)
 
             noncanonical_led = valid_led.replace(
@@ -2370,9 +2462,11 @@ class PolicyTests(unittest.TestCase):
             web.write_text(valid_web)
 
             malformed_web = valid_web.replace(
-                '        [ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ] || count=0\n'
+                '            sleep "$STARTUP_READY_SLOW_DELAY"\n'
+                "        fi\n"
                 "    done\n",
-                '        [ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ] || count=0\n',
+                '            sleep "$STARTUP_READY_SLOW_DELAY"\n'
+                "        fi\n",
             )
             web.write_text(malformed_web)
             with self.assertRaisesRegex(SystemExit, "invalid shell syntax"):
@@ -2380,8 +2474,8 @@ class PolicyTests(unittest.TestCase):
             web.write_text(valid_web)
 
             web.write_text(valid_web.replace(
-                '        [ -S "/run/libreecho/$socket.sock" ] || return 1\n',
-                '        : "$socket"\n',
+                "            bluetooth_ready || return 1\n",
+                "            :\n",
             ))
             with self.assertRaisesRegex(SystemExit, "startup contract missing"):
                 builder.validate_ui_startup_contract(bundle)
