@@ -24,6 +24,15 @@ from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
 
+# The reconciler's topology and failure-copy tests live in their own module.
+# Import them here so the CI suite, which names this module, runs them too.
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+from test_reconcile_topology_failure import (  # noqa: E402,F401
+    PreserveFailureLogsTests,
+    TopologyFailureTests,
+)
+
 
 def pipeline_text(name: str) -> str:
     pipeline_root = os.environ.get("LIBREECHO_PIPELINE_ROOT")
@@ -1888,6 +1897,52 @@ class VendorAssetContractTests(unittest.TestCase):
             for name in names:
                 self.assertTrue((update / name).exists(), name)
 
+    def test_data_cleanup_keeps_failure_logs_for_the_rollback(self) -> None:
+        """#394: the logs reconcile preserves must outlive the next boot."""
+        cleanup = TOOLS_DIR / "initramfs/libreecho-data-cleanup"
+        with tempfile.TemporaryDirectory() as temporary:
+            data_root = Path(temporary) / "data"
+            logs = data_root / "libreecho/logs"
+            logs.mkdir(parents=True)
+            (logs / "reconcile-failure.log").write_text("evidence\n")
+            result = subprocess.run(
+                ["/bin/sh", str(cleanup)],
+                env={**os.environ, "LIBREECHO_DATA_TEST_MODE": "1",
+                     "DATA_ROOT": str(data_root)},
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn("DATA_CLEANUP_REMOVED=libreecho/logs", result.stdout)
+            self.assertNotIn("DATA_CLEANUP_TOLERATED=libreecho/logs", result.stderr)
+            self.assertEqual((logs / "reconcile-failure.log").read_text(), "evidence\n")
+
+    def test_data_cleanup_still_removes_a_non_directory_logs_path(self) -> None:
+        """#394: only a plain logs directory is kept; a link or file goes."""
+        cleanup = TOOLS_DIR / "initramfs/libreecho-data-cleanup"
+        for shape in ("symlink", "file"):
+            with self.subTest(shape=shape), tempfile.TemporaryDirectory() as temporary:
+                data_root = Path(temporary) / "data"
+                outside = Path(temporary) / "outside"
+                outside.mkdir()
+                (outside / "keep").write_text("not userdata\n")
+                (data_root / "libreecho").mkdir(parents=True)
+                logs = data_root / "libreecho/logs"
+                if shape == "symlink":
+                    logs.symlink_to(outside)
+                else:
+                    logs.write_text("stray\n")
+                result = subprocess.run(
+                    ["/bin/sh", str(cleanup)],
+                    env={**os.environ, "LIBREECHO_DATA_TEST_MODE": "1",
+                         "DATA_ROOT": str(data_root)},
+                    text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("DATA_CLEANUP_REMOVED=libreecho/logs", result.stdout)
+                self.assertIn("DATA_CLEANUP_OK", result.stdout)
+                self.assertFalse(logs.exists() or logs.is_symlink())
+                self.assertEqual((outside / "keep").read_text(), "not userdata\n")
+
     def test_data_contract_keeps_owner_local_services(self) -> None:
         """#170: /data/libreecho/local is the owner's; never cleaned or fatal."""
         cleanup = TOOLS_DIR / "initramfs/libreecho-data-cleanup"
@@ -3187,8 +3242,59 @@ start_feature_service_if_enabled
         self.assertIn("if=/proc/idme/serial", init_script)
         self.assertIn("serial_suffix=${serial#\"$serial_prefix\"}", init_script)
         self.assertIn('hostname="LibreEcho-$serial_suffix"', init_script)
+        # An unreadable serial must not leave the kernel default "(none)".
+        self.assertIn("hostname=libreecho", init_script)
+        self.assertIn("hostname_source=fallback", init_script)
         self.assertIn("/proc/sys/kernel/hostname", init_script)
         self.assertIn('log "hostname-set:$hostname:$hostname_source"', init_script)
+
+    def test_boot_hostname_runs_every_source_as_shipped(self) -> None:
+        """#394: run set_boot_hostname itself; an unreadable serial names it libreecho."""
+        busybox = shutil.which("busybox")
+        if busybox is None:
+            self.skipTest("busybox is required to run the init hostname function")
+        init_script = (TOOLS_DIR / "initramfs/libreecho-init").read_text()
+        start = init_script.index("\nset_boot_hostname()\n{\n") + 1
+        end = init_script.index("\n}\n", start) + len("\n}\n")
+        function = init_script[start:end]
+        paths = ("/data/libreecho/config/web-config.json", "/proc/idme/serial",
+                 "/proc/sys/kernel/hostname")
+        for path in paths:
+            self.assertEqual(function.count(path), 1, path)
+        cases = (
+            # name, serial file content (None: unreadable), persisted config,
+            # expected hostname, expected source
+            ("serial", "G0X0AB12CD34WXYZ\n", None, "LibreEcho-WXYZ", "default"),
+            ("unreadable", None, None, "libreecho", "fallback"),
+            ("short", "ab\n", None, "libreecho", "fallback"),
+            ("persisted", None,
+             '{\n  "hostname": "Kitchen",\n  "hostname_persisted": true\n}\n',
+             "Kitchen", "persisted"),
+        )
+        for name, serial, config, expected, source in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                config_path, serial_path, hostname_path = (
+                    root / "web-config.json", root / "serial", root / "hostname")
+                if serial is not None:
+                    serial_path.write_text(serial)
+                if config is not None:
+                    config_path.write_text(config)
+                body = function
+                for path, replacement in zip(paths, (config_path, serial_path, hostname_path)):
+                    body = body.replace(path, str(replacement))
+                log_path = root / "log"
+                script = (f"BB={busybox}\n"
+                          f"log() {{ printf '%s\\n' \"$*\" >> {log_path}; }}\n"
+                          f"{body}set_boot_hostname\n")
+                result = subprocess.run([busybox, "sh", "-c", script], text=True,
+                                        capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(hostname_path.read_text(), expected + "\n")
+                log = log_path.read_text()
+                self.assertIn(f"hostname-set:{expected}:{source}\n", log)
+                self.assertEqual("hostname-idme-serial-unavailable" in log,
+                                 source == "fallback")
 
     def test_wifi_configuration_uses_persistent_secret_store(self) -> None:
         init_script = (TOOLS_DIR / "initramfs/libreecho-init").read_text()
