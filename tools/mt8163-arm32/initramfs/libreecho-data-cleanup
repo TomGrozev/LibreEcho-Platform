@@ -321,7 +321,7 @@ check_children "$DATA_ROOT/libreecho/secrets" openai-codex.json
 
 check_children "$DATA_ROOT/libreecho/update" \
     channel incoming staging state pending installed rolled-back check-status \
-    automatic-updates install.lock bootctl.confirm bootctl.confirmed feature-commit committed-manifest committed-manifest.sig restart-record first-install.pending \
+    automatic-updates install.lock bootctl.confirm bootctl.confirmed feature-commit committed-manifest committed-manifest.sig restart-record restart-record.prev rollback-superseded first-install.pending \
     first-install.confirmed boot-health boot-count boot-history \
     current previous generation.lock asset-cache fetch.lock ota.log ota.log.1 \
     config-status features-status transaction-slot \

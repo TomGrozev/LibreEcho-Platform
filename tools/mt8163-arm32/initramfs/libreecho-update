@@ -505,6 +505,36 @@ feature_file_sha256()
     printf '%s\n' "$digest"
 }
 
+record_value()
+{
+    [ -f "$2" ] && [ ! -L "$2" ] || return 0
+    $BB sed -n "s/^$1=//p" "$2" 2>/dev/null | $BB head -n 1
+}
+
+rollback_superseded()
+{
+    local tx
+    tx=$(record_value transaction_id "$UPDATE_ROOT/rolled-back")
+    [ -n "$tx" ] && [ "$tx" = "$(record_value transaction_id "$UPDATE_ROOT/rollback-superseded")" ]
+}
+
+# The health worker's restart record is live evidence only while it belongs to
+# the pending candidate, or to the latest rollback that no commit superseded.
+# Older records (and ones written before records carried a transaction id)
+# are history: a confirmed install must not read as a failed one.
+restart_record_current()
+{
+    [ -f "$UPDATE_ROOT/restart-record" ] && [ ! -L "$UPDATE_ROOT/restart-record" ] || return 1
+    local tx
+    tx=$(record_value transaction_id "$UPDATE_ROOT/restart-record")
+    [ -n "$tx" ] || return 1
+    if [ -r "$PENDING" ]; then
+        [ "$tx" = "$(record_value transaction_id "$PENDING")" ]
+        return
+    fi
+    [ "$tx" = "$(record_value transaction_id "$UPDATE_ROOT/rolled-back")" ] && ! rollback_superseded
+}
+
 transaction_status()
 {
     if [ -r "$UPDATE_ROOT/features-status" ] && [ ! -L "$UPDATE_ROOT/features-status" ]; then
@@ -517,8 +547,9 @@ transaction_status()
     [ -r "$PENDING" ] && transaction_state=pending
     # The rolled-back marker is retained rollback history, not live state, so it
     # must not mask a pending or committing transaction recorded above.
+    # A later commit supersedes the rollback (rollback-superseded names it).
     [ "$transaction_state" = none ] && [ -r "$UPDATE_ROOT/rolled-back" ] &&
-        transaction_state=rollback
+        ! rollback_superseded && transaction_state=rollback
     echo "ota_transaction_state=$transaction_state"
     [ "$transaction_state" = pending ] && echo ota_transaction_pending=1
     [ "$transaction_state" = rollback ] && echo ota_transaction_rollback=1
@@ -696,8 +727,11 @@ case "${1:-}" in
         # Issue #41: surface the persistent health-worker restart record so a
         # worker-forced reboot is distinguishable from a hardware watchdog
         # reset during OTA triage.
-        [ ! -r "$UPDATE_ROOT/restart-record" ] ||
-            { echo restart_record=1; $BB cat "$UPDATE_ROOT/restart-record"; }
+        if restart_record_current; then
+            echo restart_record=1; $BB cat "$UPDATE_ROOT/restart-record"
+        elif [ -e "$UPDATE_ROOT/restart-record" ] || [ -e "$UPDATE_ROOT/restart-record.prev" ]; then
+            echo restart_record_history=1
+        fi
         transaction_status
         feature_status
         ;;
