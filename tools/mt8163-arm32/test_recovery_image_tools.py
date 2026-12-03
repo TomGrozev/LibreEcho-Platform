@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import stat
@@ -1421,10 +1422,16 @@ class SourceTests(unittest.TestCase):
         source = engine.read_text()
         self.assertIn("#define PERIOD_SIZE 2048U", source)
         self.assertIn(".start_threshold = 1U", source)
-        # The first period is queued after amp power-up and before unmute, on
-        # both the legacy path and the Sendspin-accounted path.
+        # DMA starts after amp power-up and before unmute on every path. A
+        # start for local audio queues a silent lead-in first (Platform#325),
+        # so its unmute follows the lead-in write; AirPlay and Sendspin starts
+        # queue the first period before the later, non-lead unmute.
         power_amp = source.index("power_output_controls(card)")
-        unmute = source.index("unmute_output_controls(card)")
+        lead_write = source.index("pcm_writei(pcm, output_lead_silence,")
+        lead_unmute = source.index("unmute_output_controls(card)")
+        self.assertLess(power_amp, lead_write)
+        self.assertLess(lead_write, lead_unmute)
+        unmute = source.rindex("unmute_output_controls(card)")
         for first_write_call in ("started = write_period(pcm, output, &reference,",
                                  "started = sendspin_write_and_account("):
             first_write = source.index(first_write_call)
@@ -2197,7 +2204,22 @@ class PolicyTests(unittest.TestCase):
         valid_web = "\n".join((
             "STARTUP_READY=${STARTUP_READY:-/run/libreecho/startup-ready}",
             "STARTUP_READY_TIMEOUT_TICKS=${STARTUP_READY_TIMEOUT_TICKS:-600}",
+            "STARTUP_READY_SLOW_DELAY=${STARTUP_READY_SLOW_DELAY:-1}",
             "BT_READY_PATH=${BT_READY_PATH:-/run/libreecho/bluetooth-ready}",
+            "ESPHOMED_PIDFILE=${LIBREECHO_ESPHOMED_PIDFILE:-/var/run/libreecho-esphomed.pid}",
+            "ESPHOME_STATUS_FILE=${LIBREECHO_ESPHOME_STATUS_FILE:-/run/libreecho/esphome-status.json}",
+            "ESPHOMED_DAEMON=${LIBREECHO_ESPHOMED_DAEMON:-/usr/local/sbin/libreecho-esphomed}",
+            "ESPHOME_PORT=${LIBREECHO_ESPHOME_PORT:-6053}",
+            "SOCKET_DIR=${SOCKET_DIR:-/run/libreecho}",
+            "integration_state() {",
+            "    bit=$1",
+            "    default=$2",
+            "    integrations=",
+            "    case \"$integrations\" in",
+            "        ''|*[!0-9]*) printf '%s\\n' \"$default\" ;;",
+            "        *) printf 'disabled\\n' ;;",
+            "    esac",
+            "}",
             "bluetooth_integration_state() {",
             "    printf 'disabled\\n'",
             "}",
@@ -2208,30 +2230,55 @@ class PolicyTests(unittest.TestCase):
             "        *) return 1 ;;",
             "    esac",
             "}",
-            "airplay_integration_state() {",
-            "    printf 'disabled\\n'",
+            "feature_policy() {",
+            "    :",
+            "}",
+            "service_alive() {",
+            "    pidfile=\"/var/run/libreecho-$1.pid\"",
+            "    [ -s \"$pidfile\" ] || return 1",
+            "    pid=$(sed -n '1p' \"$pidfile\")",
+            "    case \"$pid\" in *[!0-9]*|'') return 1 ;; esac",
+            "    kill -0 \"$pid\" 2>/dev/null",
+            "}",
+            "esphome_service_ready() {",
+            "    \"$ESPHOMED_DAEMON\" --health-check \"$ESPHOMED_PIDFILE\" \"$ESPHOME_STATUS_FILE\" \\",
+            "        \"$ESPHOME_PORT\" \"$ESPHOMED_DAEMON\" ready",
             "}",
             "startup_services_ready() {",
             "    for socket in network audio mic led; do",
-            '        [ -S "/run/libreecho/$socket.sock" ] || return 1',
+            '        [ -S "$SOCKET_DIR/$socket.sock" ] || return 1',
             "    done",
-            "    case \"$(airplay_integration_state)\" in",
+            "    case \"$(integration_state 16 enabled)\" in",
             "        disabled) ;;",
             "        enabled)",
-            "            pidfile=/var/run/libreecho-airplayd.pid",
-            '            [ -S /run/libreecho/airplay.sock ] || return 1',
+            "            service_alive airplayd || return 1",
+            '            [ -S "$SOCKET_DIR/airplay.sock" ] || return 1',
             "            ;;",
             "        *) return 1 ;;",
             "    esac",
+            "    if [ \"$(feature_policy)\" = community-noncommercial ]; then",
+            "        service_alive waked || return 1",
+            '        [ -S "$SOCKET_DIR/wakeword.sock" ] || return 1',
+            "    fi",
             "    case \"$(bluetooth_integration_state)\" in",
             "        disabled) ;;",
             "        enabled)",
-            "            [ -s /var/run/libreecho-btd.pid ] || return 1",
-            "            [ -S /run/libreecho/bluetooth.sock ] || return 1",
+            "            service_alive btd || return 1",
+            '            [ -S "$SOCKET_DIR/bluetooth.sock" ] || return 1',
             "            bluetooth_ready || return 1",
             "            ;;",
             "        *) return 1 ;;",
             "    esac",
+            "    if [ \"$(integration_state 1 disabled)\" = enabled ]; then",
+            "        esphome_service_ready",
+            "    else",
+            "        for service in sttd ttsd agentd; do",
+            '            service_alive "$service" || return 1',
+            "        done",
+            "        for socket in stt tts agent; do",
+            '            [ -S "$SOCKET_DIR/$socket.sock" ] || return 1',
+            "        done",
+            "    fi",
             "}",
             "mark_startup_ready() {",
             "    count=0",
@@ -2242,9 +2289,12 @@ class PolicyTests(unittest.TestCase):
             '            mv -f "$tmp" "$STARTUP_READY"',
             "            return 0",
             "        fi",
-            "        sleep 0.1",
-            "        count=$((count + 1))",
-            '        [ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ] || count=0',
+            '        if [ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ]; then',
+            "            count=$((count + 1))",
+            "            sleep 0.1",
+            "        else",
+            '            sleep "$STARTUP_READY_SLOW_DELAY"',
+            "        fi",
             "    done",
             "}",
             "start_service() { :; }",
@@ -2338,13 +2388,21 @@ class PolicyTests(unittest.TestCase):
 
             builder.validate_ui_startup_contract(bundle)
 
+            poll_block = (
+                '        if [ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ]; then\n'
+                "            count=$((count + 1))\n"
+                "            sleep 0.1\n"
+                "        else\n"
+                '            sleep "$STARTUP_READY_SLOW_DELAY"\n'
+                "        fi\n"
+            )
+            self.assertIn(poll_block, valid_web)
             one_shot_web = valid_web
             for marker in (
                 "STARTUP_READY_TIMEOUT_TICKS=${STARTUP_READY_TIMEOUT_TICKS:-600}\n",
+                "STARTUP_READY_SLOW_DELAY=${STARTUP_READY_SLOW_DELAY:-1}\n",
                 "    while :; do\n",
-                "        sleep 0.1\n",
-                "        count=$((count + 1))\n",
-                '        [ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ] || count=0\n',
+                poll_block,
             ):
                 one_shot_web = one_shot_web.replace(marker, "")
             loop_done = one_shot_web.rfind("    done\n")
@@ -2353,6 +2411,47 @@ class PolicyTests(unittest.TestCase):
             web.write_text(one_shot_web)
             with self.assertRaisesRegex(SystemExit, "STARTUP_READY_TIMEOUT_TICKS"):
                 builder.validate_ui_startup_contract(bundle)
+            web.write_text(valid_web)
+
+            # Earlier gate shapes are refused: the 5 s exponential backoff
+            # (late startup marker), ten probes a second forever (no slow
+            # phase), and an integrations-mask fallback that reads AirPlay
+            # as disabled (gate opens without airplayd).
+            backoff_web = valid_web.replace(
+                "STARTUP_READY_TIMEOUT_TICKS=${STARTUP_READY_TIMEOUT_TICKS:-600}\n"
+                "STARTUP_READY_SLOW_DELAY=${STARTUP_READY_SLOW_DELAY:-1}\n",
+                "STARTUP_READY_MAX_DELAY=${STARTUP_READY_MAX_DELAY:-5}\n",
+            ).replace("    count=0\n", "    delay=1\n").replace(
+                poll_block,
+                '        sleep "$delay"\n'
+                "        delay=$((delay * 2))\n"
+                '        [ "$delay" -le "$STARTUP_READY_MAX_DELAY" ] || delay=$STARTUP_READY_MAX_DELAY\n',
+            )
+            self.assertNotEqual(backoff_web, valid_web)
+            web.write_text(backoff_web)
+            with self.assertRaisesRegex(SystemExit, "STARTUP_READY_TIMEOUT_TICKS"):
+                builder.validate_ui_startup_contract(bundle)
+            forever_web = valid_web.replace(
+                "STARTUP_READY_SLOW_DELAY=${STARTUP_READY_SLOW_DELAY:-1}\n", ""
+            ).replace(
+                poll_block,
+                "        sleep 0.1\n"
+                "        count=$((count + 1))\n"
+                '        [ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ] || count=0\n',
+            )
+            self.assertNotEqual(forever_web, valid_web)
+            web.write_text(forever_web)
+            with self.assertRaisesRegex(SystemExit, "STARTUP_READY_SLOW_DELAY"):
+                builder.validate_ui_startup_contract(bundle)
+            for old, new in (
+                ('case "$(integration_state 16 enabled)" in',
+                 'case "$(integration_state 16)" in'),
+                ("printf '%s\\n' \"$default\" ;;", "printf '%s\\n' disabled ;;"),
+            ):
+                self.assertIn(old, valid_web)
+                web.write_text(valid_web.replace(old, new))
+                with self.assertRaisesRegex(SystemExit, "startup contract missing"):
+                    builder.validate_ui_startup_contract(bundle)
             web.write_text(valid_web)
 
             noncanonical_led = valid_led.replace(
@@ -2369,9 +2468,11 @@ class PolicyTests(unittest.TestCase):
             web.write_text(valid_web)
 
             malformed_web = valid_web.replace(
-                '        [ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ] || count=0\n'
+                '            sleep "$STARTUP_READY_SLOW_DELAY"\n'
+                "        fi\n"
                 "    done\n",
-                '        [ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ] || count=0\n',
+                '            sleep "$STARTUP_READY_SLOW_DELAY"\n'
+                "        fi\n",
             )
             web.write_text(malformed_web)
             with self.assertRaisesRegex(SystemExit, "invalid shell syntax"):
@@ -2379,8 +2480,8 @@ class PolicyTests(unittest.TestCase):
             web.write_text(valid_web)
 
             web.write_text(valid_web.replace(
-                '        [ -S "/run/libreecho/$socket.sock" ] || return 1\n',
-                '        : "$socket"\n',
+                "            bluetooth_ready || return 1\n",
+                "            :\n",
             ))
             with self.assertRaisesRegex(SystemExit, "startup contract missing"):
                 builder.validate_ui_startup_contract(bundle)
@@ -3334,7 +3435,11 @@ start_feature_service_if_enabled
         self.assertIn("mount -t configfs configfs /sys/kernel/config", source)
         self.assertIn("functions/ffs.adb", source)
         self.assertIn("configs/c.1/ffs.adb", source)
-        self.assertIn("mount -t functionfs -o uid=2000,gid=2000 adb /dev/usb-ffs/adb", source)
+        self.assertIn(
+            "mount -t functionfs -o uid=2000,gid=2000,no_disconnect=1 "
+            "adb /dev/usb-ffs/adb",
+            source,
+        )
         self.assertIn("configfs-mounted", source)
         self.assertIn("functionfs-mounted", source)
         self.assertIn("adbd-started:", source)
@@ -3358,6 +3463,112 @@ start_feature_service_if_enabled
         self.assertLess(ffs_mount, adbd)
         self.assertLess(adbd, endpoints)
         self.assertLess(endpoints, bind)
+
+    def test_adb_transport_survives_ffs_close_with_detached_udc_rebind(self) -> None:
+        source = (TOOLS_DIR / "initramfs/libreecho-init").read_text()
+        self.assertIn("ensure_chr /dev/kmsg 1 11", source)
+        self.assertLess(
+            source.index("ensure_chr /dev/kmsg 1 11"), source.index("\nlog()\n")
+        )
+        # f_fs clears the UDC when adbd closes it unless no_disconnect is set;
+        # its fsparam_bool rejects the bare flag, so the value is required.
+        self.assertIn(",no_disconnect=1 adb /dev/usb-ffs/adb", source)
+        bind = source.index('> "$G/UDC"', source.index("/dev/usb-ffs/adb/ep1"))
+        supervisor = source.index('while $BB kill -0 "$adbd_pid"', bind)
+        self.assertLess(bind, supervisor)
+        opener = source.rindex("(", 0, supervisor)
+        self.assertEqual(source[opener:opener + 1], "(")
+        self.assertIn(") &", source[opener:])
+        block = source[opener:source.index(") &", opener)]
+        self.assertIn('echo "$udc" > "$G/UDC"', block)
+        self.assertIn('[ -e /dev/usb-ffs/adb/ep1 ]', block)
+        self.assertIn('[ -e /dev/usb-ffs/adb/ep2 ]', block)
+
+    def run_udc_rebind_poller(self, *, polls: int, role: str = "device",
+                              udc_refuses: bool = False) -> tuple[str, list[str], str]:
+        """Run the init's detached UDC poller body for `polls` adbd liveness checks.
+
+        BB is a stub: `kill -0` reports adbd alive `polls` times, `sleep`
+        records its interval instead of sleeping.  FunctionFS and the USB role
+        class are rewritten to a scratch tree.
+        """
+        source = (TOOLS_DIR / "initramfs/libreecho-init").read_text()
+        supervisor = source.index('while $BB kill -0 "$adbd_pid"',
+                                  source.index("no_disconnect should keep"))
+        opener = source.rindex("(\n", 0, supervisor)
+        body = source[opener + 2:source.index("\n                ) &", opener)]
+        busybox = shutil.which("busybox") or "/bin/busybox"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ffs = root / "ffs"
+            ffs.mkdir()
+            (ffs / "ep1").write_text("")
+            (ffs / "ep2").write_text("")
+            role_dir = root / "usb_role" / "musb-role"
+            role_dir.mkdir(parents=True)
+            (role_dir / "role").write_text(role + "\n")
+            gadget = root / "gadget"
+            gadget.mkdir()
+            if udc_refuses:
+                (gadget / "UDC").mkdir()
+            else:
+                (gadget / "UDC").write_text("\n")
+            (root / "alive").write_text(f"{polls}\n")
+            stub = root / "bb"
+            stub.write_text(
+                "#!" + busybox + " sh\n"
+                f"state={shlex.quote(str(root))}\n"
+                'case "$1" in\n'
+                '  sleep) printf "%s\\n" "$2" >> "$state/sleeps"; exit 0 ;;\n'
+                '  kill) n=$(' + busybox + ' cat "$state/alive"); [ "$n" -gt 0 ] || exit 1\n'
+                '        echo $((n - 1)) > "$state/alive"; exit 0 ;;\n'
+                'esac\n'
+                'exec ' + busybox + ' "$@"\n'
+            )
+            stub.chmod(0o755)
+            body = body.replace("/dev/usb-ffs/adb", str(ffs))
+            body = body.replace("/sys/class/usb_role", str(root / "usb_role"))
+            script = (
+                f"BB={shlex.quote(str(stub))}\n"
+                f"G={shlex.quote(str(gadget))}\n"
+                "udc=musb-hdrc.0.auto\n"
+                "adbd_pid=4242\n"
+                f"log() {{ printf '%s\\n' \"$*\" >> {shlex.quote(str(root / 'log'))}; }}\n"
+                + body + "\n"
+            )
+            result = subprocess.run([busybox, "sh", "-c", script], text=True,
+                                    capture_output=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            log = (root / "log").read_text() if (root / "log").exists() else ""
+            sleeps = ((root / "sleeps").read_text().split()
+                      if (root / "sleeps").exists() else [])
+            bound = "" if udc_refuses else (gadget / "UDC").read_text()
+            return log, sleeps, bound
+
+    def test_udc_rebind_poller_is_bounded_and_rebinds_once(self) -> None:
+        log, sleeps, bound = self.run_udc_rebind_poller(polls=70)
+        self.assertEqual(bound.strip(), "musb-hdrc.0.auto")
+        self.assertEqual(log.splitlines(),
+                         ["udc-rebound:musb-hdrc.0.auto", "udc-rebind-supervisor-exit"])
+        # One-second polls only while the boot transport settles, then 15 s:
+        # it never polls every second for adbd's lifetime.
+        self.assertEqual(sleeps, ["1"] * 60 + ["15"] * 10)
+
+    def test_udc_rebind_poller_leaves_a_host_role_alone(self) -> None:
+        log, sleeps, bound = self.run_udc_rebind_poller(polls=5, role="host")
+        self.assertEqual(bound.strip(), "")
+        self.assertEqual(log.splitlines(), ["udc-rebind-supervisor-exit"])
+
+    def test_udc_rebind_poller_gives_up_on_a_refusing_udc(self) -> None:
+        log, sleeps, _ = self.run_udc_rebind_poller(polls=200, udc_refuses=True)
+        self.assertEqual(log.splitlines(), [
+            "udc-rebind-failed:musb-hdrc.0.auto:1",
+            "udc-rebind-failed:musb-hdrc.0.auto:2",
+            "udc-rebind-failed:musb-hdrc.0.auto:3",
+            "udc-rebind-gave-up",
+            "udc-rebind-supervisor-exit",
+        ])
+        self.assertEqual(sleeps, ["1", "1"])
 
     def test_production_pipeline_requires_full_mt8163_hardware_closure(self) -> None:
         """Regression: a generic FunctionFS kernel must not pass as MT8163-ready."""
