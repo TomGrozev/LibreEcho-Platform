@@ -63,16 +63,18 @@ export PATH
 umask 022
 
 # Product-specific behaviour enters the shared control plane only as a named
-# hook file in the image's hook directory.  A hook is sourced in this shell, so
-# it shares log(), BB and any state a later hook needs, and its status becomes
-# le_hook's status.  Status 1 means "this image has no such hook"; every call
-# site then runs the shared default, so hooks reserve 1 for that purpose.
+# hook file in the image's hook directory.  A hook runs in a subshell of init,
+# so its exit, a syntax error or a failing command cannot end PID 1.  It still
+# shares log() and BB; state a later hook needs must go through a file or the
+# environment.  Its status becomes le_hook's status.  Status 1 means "this
+# image has no such hook"; every call site then runs the shared default, so
+# hooks reserve 1 for that purpose.
 LE_HOOK_DIR=${LE_HOOK_DIR:-/usr/local/lib/libreecho/hooks}
 le_hook()
 {
     le_hook_file=$LE_HOOK_DIR/$1
     [ -f "$le_hook_file" ] || return 1
-    . "$le_hook_file"
+    ( . "$le_hook_file" )
 }
 
 # Service profile is immutable image policy, never userdata policy.  Missing or
@@ -1324,7 +1326,8 @@ VENDOR_ASSETS_OK=0
 # from /etc/libreecho/target.  The wmt helpers only exist for the MT8163 stack,
 # so their presence gates the shared path; an image whose importer needs no
 # helper for its own firmware layout ships a vendor-import-ready hook instead.
-# Loading the identity here also refuses a target file this loader cannot map.
+# A target file this loader cannot map leaves TARGET_ID empty.  The `|| true`
+# keeps boot going; the OTA loaders then refuse to act on an unmapped target.
 load_image_target || true
 vendor_tools_present=0
 if [ -x /sbin/wmt_configure ] &&
