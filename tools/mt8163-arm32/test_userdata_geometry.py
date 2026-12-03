@@ -175,7 +175,7 @@ class UserdataBootctlGeometryTests(unittest.TestCase):
             r'static const struct partition_contract ' + table_name + r'\[\] = \{.*?\n\};',
             source, re.S,
         )[0]
-        helper = re.search(r'#define USERDATA_MIN_SECTORS.*?static int partition_sectors_match\(.*?\n\}', source, re.S)[0]
+        helper = re.search(r'#define USERDATA_MAX_SECTORS.*?static int partition_sectors_match\(.*?\n\}', source, re.S)[0]
         code = '#include <stdio.h>\n#include <string.h>\n' + contract + '\n' + table + '\n' + helper + (
             r'''
 int main(int argc, char **argv) {

@@ -165,8 +165,11 @@ class LidarBootctlLayoutTests(unittest.TestCase):
         self.assertIn('boot_layout = "lidar"', lidar)
         self.assertIn('"misc", 1024', lidar)
         self.assertIn('"swdl", 65536', lidar)
-        userdata = next(size for _, name, size in targets.PARTITIONS if name == 'userdata')
-        self.assertIn(f'"userdata", {userdata}', lidar)
+        # The Lidar table carries userdata at the shared floor; the live size
+        # from the target descriptor must sit inside the shared accepted range.
+        live = next(size for _, name, size in targets.PARTITIONS if name == 'userdata')
+        self.assertIn('"userdata", 2137088', lidar)
+        self.assertTrue(2137088 <= live <= 33554432)
         shared = self.preprocess()
         self.assertNotIn('partitions_lidar[]', shared)
         self.assertNotIn('boot_layout = "lidar"', shared)
