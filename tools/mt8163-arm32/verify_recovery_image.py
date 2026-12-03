@@ -1395,8 +1395,12 @@ def validate_target_identity_parsers(entries: dict[str, Entry]) -> None:
                 "log() { :; }\n"
                 + body + "\n" + invoke + "\n"
             )
-            result = subprocess.run([*command, "sh", str(script)],
-                                    capture_output=True, text=True)
+            try:
+                result = subprocess.run([*command, "sh", str(script)],
+                                        capture_output=True, text=True, timeout=30)
+            except subprocess.TimeoutExpired:
+                errors.append(f"image target parser timed out: {label}")
+                continue
             expected = (release_slug if function_name == "load_fetch_target"
                         else f"{target_id} {release_slug}")
             if result.returncode != 0 or result.stdout.strip() != expected:
@@ -1459,6 +1463,7 @@ def validate_initramfs(ramdisk: bytes, manifest: dict[str, object],
     validate_no_connectivity_autostart(entries)
     if expected_target is not None:
         validate_target_identity(entries, manifest, expected_target, target_descriptor_sha256)
+        validate_target_identity_parsers(entries)
     target = expected_target or "radar_puffin"
     if manifest.get("image_profile") != expected_image_profile:
         fail("image profile manifest mismatch")
