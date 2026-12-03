@@ -1656,7 +1656,13 @@ start_wifi_network_sequence()
         $BB sleep 1
         i=$((i + 1))
     done
-    [ -e /sys/class/net/wlan0 ] || { log wlan0-registration-timeout; return 1; }
+    if [ ! -e /sys/class/net/wlan0 ]; then
+        log wlan0-registration-timeout
+        # Without wlan0 the post-activation hook still has to run: it
+        # rebinds Bluetooth that wireless-activate released.
+        le_hook wireless-post-activate
+        return 1
+    fi
     # wlan0 now exists: record the boot-scoped radio-ready marker the recovery
     # service graph waits on before it starts networkd (see
     # recovery_radio_ready_wait).  Harmless on an ordinary boot.
