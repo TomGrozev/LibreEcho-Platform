@@ -497,6 +497,9 @@ class BootWatchdogFeederContracts(unittest.TestCase):
         self.assertIn("$BB watchdog -T 60 -t 5 /dev/watchdog0", self.body)
         self.assertIn("/sys/class/watchdog/watchdog0/dev", self.body)
         self.assertIn("pmsg_marker watchdog-feeder-started", self.body)
+        # A dead feeder resets the board after its timeout, so the OOM killer
+        # must never pick it.
+        self.assertIn('echo -1000 > "/proc/$pid/oom_score_adj"', self.body)
 
     def _run(self, open_timeout: str | None) -> tuple[str, str]:
         with tempfile.TemporaryDirectory() as tmp:

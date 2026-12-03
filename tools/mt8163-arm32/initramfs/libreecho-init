@@ -591,8 +591,11 @@ fi
 # console log and the pmsg markers across that reset.  Reaching here means
 # userspace is running: take the watchdog over so the deadline does not fire.
 # A kernel without a deadline keeps feeding the watchdog itself, and is left
-# to do so.  If the feeder is killed without its magic close, the watchdog core
-# resumes feeding; if it is stopped with one, the watchdog is stopped.
+# to do so.  Once started, the feeder owns the watchdog: if it dies without its
+# magic close (SIGKILL, a crash), the core keeps the hardware fed only until the
+# feeder's 60 s timeout runs out and the board then resets -- the usual
+# watchdog contract.  It is therefore shielded from the OOM killer.  A clean
+# SIGTERM writes the magic close and disarms the watchdog.
 start_watchdog_feeder()
 {
     deadline=$($BB cat /sys/module/watchdog/parameters/open_timeout 2>/dev/null)
@@ -623,6 +626,9 @@ start_watchdog_feeder()
     # Feed every 5 s with a 60 s timeout: the core feeds the 31 s hardware
     # limit in between, so only a feeder stalled for a minute resets the board.
     if $BB watchdog -T 60 -t 5 /dev/watchdog0 </dev/null >/dev/null 2>&1; then
+        for pid in $($BB pgrep -f 'watchdog -T 60 -t 5 /dev/watchdog0'); do
+            echo -1000 > "/proc/$pid/oom_score_adj" 2>/dev/null || true
+        done
         log "watchdog-feeder-started:deadline=$deadline"
         pmsg_marker watchdog-feeder-started
     else
