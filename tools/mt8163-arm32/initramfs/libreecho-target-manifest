@@ -5,7 +5,7 @@ VERIFY=${VERIFY:-/usr/local/libexec/libreecho-update-verify}
 PUBLIC_KEY=${PUBLIC_KEY:-/etc/libreecho/ota-public-key.hex}
 load_image_target()
 {
-    local target_file=${TARGET_FILE:-/etc/libreecho/target} target_count slug_count
+    local target_file=${TARGET_FILE:-/etc/libreecho/target} target_count slug_count default_slug
     TARGET_ID=
     TARGET_SLUG=
     if [ ! -e "$target_file" ] && [ ! -L "$target_file" ]; then
@@ -21,12 +21,15 @@ load_image_target()
     [ "$slug_count" -le 1 ] || return 1
     TARGET_ID=$($BB sed -n 's/^target_id=//p' "$target_file")
     TARGET_SLUG=$($BB sed -n 's/^release_slug=//p' "$target_file")
+    # target_id is checked whether or not release_slug is present: a present
+    # slug only overrides the historic slug of a known target.
+    case "$TARGET_ID" in
+        radar_puffin) default_slug=radar-puffin ;;
+        biscuit) default_slug=biscuit ;;
+        *) TARGET_ID=; TARGET_SLUG=; return 1 ;;
+    esac
     case "$TARGET_SLUG" in
-        '') case "$TARGET_ID" in
-                radar_puffin) TARGET_SLUG=radar-puffin ;;
-                biscuit) TARGET_SLUG=biscuit ;;
-                *) TARGET_ID=; return 1 ;;
-            esac ;;
+        '') TARGET_SLUG=$default_slug ;;
         *[!a-z0-9-]*) TARGET_ID=; TARGET_SLUG=; return 1 ;;
     esac
 }
