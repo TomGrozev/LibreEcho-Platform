@@ -584,6 +584,55 @@ if ! setup_pstore; then
     log pstore-mount-failed
 fi
 
+# The bootloader starts the RGU watchdog before Linux.  A kernel built with a
+# watchdog boot deadline (watchdog.open_timeout) feeds it only until that
+# deadline, so a boot that stalls before reaching here resets, the bootloader
+# counts the failed try and the A/B fallback can happen; ramoops keeps the
+# console log and the pmsg markers across that reset.  Reaching here means
+# userspace is running: take the watchdog over so the deadline does not fire.
+# A kernel without a deadline keeps feeding the watchdog itself, and is left
+# to do so.  If the feeder is killed without its magic close, the watchdog core
+# resumes feeding; if it is stopped with one, the watchdog is stopped.
+start_watchdog_feeder()
+{
+    deadline=$($BB cat /sys/module/watchdog/parameters/open_timeout 2>/dev/null)
+    case "$deadline" in
+        ''|0|*[!0-9]*)
+            log watchdog-feeder-not-needed
+            return 0
+            ;;
+    esac
+    devno=$($BB cat /sys/class/watchdog/watchdog0/dev 2>/dev/null)
+    case "$devno" in
+        ''|*[!0-9:]*|*:*:*)
+            log watchdog-node-unavailable
+            pmsg_marker watchdog-node-unavailable
+            return 1
+            ;;
+    esac
+    if [ ! -c /dev/watchdog0 ]; then
+        $BB rm -f /dev/watchdog0
+        $BB mknod /dev/watchdog0 c "${devno%:*}" "${devno#*:}" 2>/dev/null || true
+    fi
+    if [ ! -c /dev/watchdog0 ]; then
+        log watchdog-node-failed
+        pmsg_marker watchdog-node-failed
+        return 1
+    fi
+    $BB chmod 0600 /dev/watchdog0 2>/dev/null
+    # Feed every 5 s with a 60 s timeout: the core feeds the 31 s hardware
+    # limit in between, so only a feeder stalled for a minute resets the board.
+    if $BB watchdog -T 60 -t 5 /dev/watchdog0 </dev/null >/dev/null 2>&1; then
+        log "watchdog-feeder-started:deadline=$deadline"
+        pmsg_marker watchdog-feeder-started
+    else
+        log watchdog-feeder-failed
+        pmsg_marker watchdog-feeder-failed
+        return 1
+    fi
+}
+start_watchdog_feeder || true
+
 # Production LAN exposure requires a valid WebUI account database even when
 # the optional SSH bundle is absent. Keep this validator aligned with the SSH
 # supervisor's fail-closed account contract.
