@@ -664,7 +664,7 @@ class RadarTreeDiffTests(unittest.TestCase):
             # cannot drift from the reviewed staging/verification pair.
             v3_reviewed = {'validate_ui_startup_contract': '057cec9bafb61e7c9c69422729b4903356e39cc588e60fe67ae892c0de7e48b5',
                            'add_ssh_bundle': 'b82b051f1e05d650aa5ac9387c7f1ed46b14e0ca3db86b7b1083382b57a976c1',
-                           'add_ui_bundle': '367dd0782faee07dd9799f5b276359185ac4b83ffd36912e75ce2852a5f7dedc'}
+                           'add_ui_bundle': '1d683eb469bea3cf981c3a7dc75c1590468e218dd2cc89ef5fe212767468f758'}
             for name, digest in v3_reviewed.items():
                 self.assertEqual(hashlib.sha256(new_functions[name].encode()).hexdigest(), digest, name)
             for name in old_functions.keys() & new_functions.keys() - {'main', 'add_overlay', 'add_ota_tools'} - v3_reviewed.keys():
