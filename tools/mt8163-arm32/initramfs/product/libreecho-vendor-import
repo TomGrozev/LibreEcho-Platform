@@ -1,0 +1,746 @@
+#!/bin/sh
+# PRODUCT importer. Only a product overlay that replaces the shared
+# libreecho-vendor-import stages this file (its installed path is the same).
+# The shared MT8163 importer stays byte-identical to release/0.15.0, so radar
+# and biscuit images do not carry the import-profile code.
+# Import the minimum connectivity firmware from the owner's stock OS.
+# No vendor bytes are distributed or persisted by LibreEcho.  A spec either
+# hash-pins every row or marks a per-unit row whose file is only bounded by
+# size.  A product image may ship an import profile that selects one pinned
+# spec and its status vocabulary; only hash/size identity is ever persisted,
+# never the vendor payload bytes.
+set -eu
+
+DATA_ROOT=${DATA_ROOT:-/data}
+TEST_MODE=${LIBREECHO_VENDOR_TEST_MODE:-0}
+# The default spec stays on v1 so existing units see no behaviour change: v1
+# and v2 are the revisions that have always shipped as the default, and flipping
+# the default to v3 would regress any unit whose stock ROM patches hash to those.
+# v3 is shipped alongside and is selectable through SPEC_OVERRIDE /
+# ENROLLED_SPEC for units carrying the newer revision - verified on a biscuit
+# Dot whose stock hashes to v3. The revision tracks the owner's stock build, not
+# the product, so either can appear on either unit.
+BUNDLE_ID=mt8163-v181-stock-v1
+SPEC_DIR=${LIBREECHO_VENDOR_SPEC_DIR:-/etc/libreecho/vendor-assets}
+IMPORT_PROFILE=$SPEC_DIR/import-profile
+SPEC_OVERRIDE=${LIBREECHO_VENDOR_SPEC:-}
+SPEC=${SPEC_OVERRIDE:-$SPEC_DIR/$BUNDLE_ID.tsv}
+ENROLLED_SPEC=${LIBREECHO_VENDOR_ENROLLED_SPEC:-$DATA_ROOT/libreecho/config/vendor-assets.tsv}
+FIRMWARE_ROOT=${LIBREECHO_VENDOR_FIRMWARE_ROOT:-/lib/firmware}
+SYSTEM_A_DEV=${LIBREECHO_VENDOR_SYSTEM_A_DEV:-/dev/mmcblk0p13}
+SYSTEM_A_SYSFS=${LIBREECHO_VENDOR_SYSTEM_A_SYSFS:-/sys/class/block/mmcblk0p13}
+SOURCE_ROOT=${LIBREECHO_VENDOR_SOURCE_ROOT:-}
+STAGE_PARENT=${LIBREECHO_VENDOR_STAGE_PARENT:-/tmp/libreecho-vendor-import}
+STATUS_PATH=${LIBREECHO_VENDOR_STATUS_PATH:-/run/libreecho/vendor-import.status}
+FORCE_MARKER=${LIBREECHO_VENDOR_FORCE_MARKER:-$DATA_ROOT/libreecho/config/vendor-import-force-next-boot}
+MOUNT_ROOT=/tmp/libreecho-stock-system-a
+SOURCE_LAYOUTS='etc/firmware vendor/firmware system/vendor/firmware system/etc/firmware'
+STAGE=
+ACTIVE_SPEC=$SPEC
+STAGE_PARENT_CREATED=0
+MOUNTED=0
+FORCE_REQUESTED=0
+PRODUCT_MODE=0
+PRODUCT_STATUS_STATE=ready
+PRODUCT_VERIFICATION=none
+VERIFICATION=none
+SELECTED_LAYOUT=none
+STATUS_STATE=starting
+STATUS_ERROR=none
+
+write_status()
+{
+    status_parent=${STATUS_PATH%/*}
+    status_temp=$STATUS_PATH.tmp.$$
+    [ "$status_parent" != "$STATUS_PATH" ] || return 0
+    [ -d "$status_parent" ] && [ ! -L "$status_parent" ] || return 0
+    {
+        printf 'state=%s\n' "$STATUS_STATE"
+        printf 'verification=%s\n' "$VERIFICATION"
+        printf 'source_partition=system_a\n'
+        printf 'source_layout=%s\n' "$SELECTED_LAYOUT"
+        printf 'force_requested=%s\n' "$FORCE_REQUESTED"
+        printf 'error=%s\n' "$STATUS_ERROR"
+    } > "$status_temp"
+    chmod 0600 "$status_temp"
+    mv "$status_temp" "$STATUS_PATH"
+}
+
+prepare_status_path()
+{
+    status_parent=${STATUS_PATH%/*}
+    status_base=${status_parent%/*}
+    [ "$status_parent" != "$STATUS_PATH" ] || return 1
+    [ -n "$status_parent" ] || return 1
+    [ "$status_base" != "$status_parent" ] || return 1
+    [ -n "$status_base" ] || status_base=/
+    if [ ! -e "$status_base" ]; then
+        mkdir "$status_base" || return 1
+        chmod 0755 "$status_base" || return 1
+    fi
+    [ -d "$status_base" ] && [ ! -L "$status_base" ] || return 1
+    if [ ! -e "$status_parent" ]; then
+        mkdir "$status_parent" || return 1
+        chmod 0755 "$status_parent" || return 1
+    fi
+    [ -d "$status_parent" ] && [ ! -L "$status_parent" ] || return 1
+    if [ -e "$STATUS_PATH" ]; then
+        [ -f "$STATUS_PATH" ] && [ ! -L "$STATUS_PATH" ] || return 1
+    fi
+}
+
+# A product image may ship an import profile beside its specs.  The profile
+# selects one pinned spec and the product's status vocabulary; without one the
+# importer keeps the historic MT8163 selection and status contract.
+load_import_profile()
+{
+    PRODUCT_MODE=0
+    [ -f "$IMPORT_PROFILE" ] && [ ! -L "$IMPORT_PROFILE" ] || return 0
+    profile_mode=
+    profile_bundle=
+    profile_state=
+    profile_verification=
+    # A final line without a trailing newline still has to be read: read
+    # returns non-zero for it, so accept it when it carries a key.
+    while IFS='=' read -r profile_key profile_value || [ -n "$profile_key" ]; do
+        case "$profile_key" in
+            mode) profile_mode=$profile_value ;;
+            bundle_id) profile_bundle=$profile_value ;;
+            status_state) profile_state=$profile_value ;;
+            verification) profile_verification=$profile_value ;;
+            ''|'#'*) continue ;;
+            *) fail VENDOR_IMPORT_PROFILE_KEY_INVALID ;;
+        esac
+    done < "$IMPORT_PROFILE"
+    [ "$profile_mode" = product-per-unit-v1 ] || fail VENDOR_IMPORT_PROFILE_MODE_INVALID
+    case "$profile_bundle" in
+        ''|*[!A-Za-z0-9._-]*) fail VENDOR_IMPORT_PROFILE_BUNDLE_INVALID ;;
+    esac
+    case "$profile_state" in
+        ''|*[!A-Za-z0-9._-]*) fail VENDOR_IMPORT_PROFILE_STATUS_INVALID ;;
+    esac
+    case "$profile_verification" in
+        ''|*[!A-Za-z0-9._-]*) fail VENDOR_IMPORT_PROFILE_VERIFICATION_INVALID ;;
+    esac
+    PRODUCT_MODE=1
+    BUNDLE_ID=$profile_bundle
+    SPEC=${SPEC_OVERRIDE:-$SPEC_DIR/$BUNDLE_ID.tsv}
+    ACTIVE_SPEC=$SPEC
+    PRODUCT_STATUS_STATE=$profile_state
+    PRODUCT_VERIFICATION=$profile_verification
+}
+
+spec_has_per_unit()
+{
+    grep -q '^per-unit|' "$1" 2>/dev/null
+}
+
+# A per-unit size cell is either one exact byte count or an inclusive
+# MIN-MAX range; the format comes from the spec, never from the importer.
+validate_per_unit_size()
+{
+    case "$1" in
+        *-*)
+            size_min=${1%%-*}
+            size_max=${1#*-}
+            case "$size_min" in ''|*[!0-9]*) return 1 ;; esac
+            case "$size_max" in ''|*[!0-9]*) return 1 ;; esac
+            [ "$size_min" -ge 1 ] && [ "$size_min" -le "$size_max" ]
+            ;;
+        ''|*[!0-9]*) return 1 ;;
+        *) [ "$1" -ge 1 ] ;;
+    esac
+}
+
+# Per-unit files cannot be hash-pinned globally; they must still be regular
+# files whose size satisfies the spec's exact or bounded size cell.
+per_unit_file_ok()
+{
+    [ -f "$2" ] && [ ! -L "$2" ] || return 1
+    per_unit_size=$(stat -c %s "$2") || return 1
+    case "$1" in
+        *-*)
+            size_min=${1%%-*}
+            size_max=${1#*-}
+            [ "$per_unit_size" -ge "$size_min" ] && \
+                [ "$per_unit_size" -le "$size_max" ]
+            ;;
+        ''|*[!0-9]*) return 1 ;;
+        *) [ "$per_unit_size" -eq "$1" ] ;;
+    esac
+}
+
+fail()
+{
+    STATUS_STATE=failed
+    STATUS_ERROR=$1
+    write_status
+    printf '%s\n' "$1" >&2
+    exit 2
+}
+
+cleanup()
+{
+    if [ "$MOUNTED" -eq 1 ]; then
+        umount "$MOUNT_ROOT" 2>/dev/null || true
+    fi
+    if [ -n "$STAGE" ] && { [ -e "$STAGE" ] || [ -L "$STAGE" ]; }; then
+        rm -rf "$STAGE"
+    fi
+    if [ "$STAGE_PARENT_CREATED" -eq 1 ]; then
+        rmdir "$STAGE_PARENT" 2>/dev/null || true
+    fi
+    if [ "$TEST_MODE" != 1 ]; then
+        rmdir "$MOUNT_ROOT" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT HUP INT TERM
+
+# A product spec is structural: every row names a target the importer will
+# install, with either a 64-hex digest and positive size, or a per-unit row
+# whose size cell is an exact count or MIN-MAX range.  Product identity lives in
+# the spec and profile, not in this shared importer.
+validate_product_spec_file()
+{
+    spec_path=$1
+    [ -f "$spec_path" ] && [ ! -L "$spec_path" ] || fail VENDOR_IMPORT_SPEC_MISSING
+    count=0
+    validated_targets=
+    while IFS='|' read -r expected_hash expected_size source_name target_name; do
+        [ -n "$expected_hash" ] || continue
+        case "$source_name" in
+            etc/firmware/*|vendor/firmware/*|system/vendor/firmware/*|system/etc/firmware/*) ;;
+            *) fail VENDOR_IMPORT_SPEC_SOURCE_INVALID ;;
+        esac
+        case "$source_name" in *..*|*//*|*/./*) fail VENDOR_IMPORT_SPEC_SOURCE_INVALID ;; esac
+        [ "${source_name##*/}" = "$target_name" ] || fail VENDOR_IMPORT_SPEC_SOURCE_TARGET_MISMATCH
+        case "$target_name" in
+            ''|*/*|..|.) fail VENDOR_IMPORT_SPEC_TARGET_INVALID ;;
+        esac
+        case "$validated_targets" in
+            *"|$target_name|"*) fail VENDOR_IMPORT_SPEC_TARGET_DUPLICATE ;;
+        esac
+        validated_targets="$validated_targets|$target_name|"
+        case "$expected_hash" in
+            per-unit)
+                validate_per_unit_size "$expected_size" || \
+                    fail VENDOR_IMPORT_SPEC_SIZE_INVALID
+                ;;
+            *[!0-9a-f]*|'') fail VENDOR_IMPORT_SPEC_HASH_INVALID ;;
+            *)
+                [ "${#expected_hash}" -eq 64 ] || fail VENDOR_IMPORT_SPEC_HASH_INVALID
+                case "$expected_size" in
+                    ''|*[!0-9]*) fail VENDOR_IMPORT_SPEC_SIZE_INVALID ;;
+                esac
+                [ "$expected_size" -gt 0 ] || fail VENDOR_IMPORT_SPEC_SIZE_INVALID
+                ;;
+        esac
+        count=$((count + 1))
+    done < "$spec_path"
+    [ "$count" -gt 0 ] || fail VENDOR_IMPORT_SPEC_COUNT_INVALID
+}
+
+validate_spec_file()
+{
+    if [ "$PRODUCT_MODE" -eq 1 ]; then
+        validate_product_spec_file "$1"
+        return $?
+    fi
+    spec_path=$1
+    [ -f "$spec_path" ] && [ ! -L "$spec_path" ] || fail VENDOR_IMPORT_SPEC_MISSING
+    count=0
+    saw_patch_0=0
+    saw_patch_1=0
+    saw_wifi=0
+    saw_wmt=0
+    while IFS='|' read -r expected_hash expected_size source_name target_name; do
+        [ -n "$expected_hash" ] || continue
+        case "$expected_hash" in
+            *[!0-9a-f]*|'') fail VENDOR_IMPORT_SPEC_HASH_INVALID ;;
+        esac
+        [ "${#expected_hash}" -eq 64 ] || fail VENDOR_IMPORT_SPEC_HASH_INVALID
+        case "$expected_size" in
+            ''|*[!0-9]*) fail VENDOR_IMPORT_SPEC_SIZE_INVALID ;;
+        esac
+        [ "$expected_size" -gt 0 ] || fail VENDOR_IMPORT_SPEC_SIZE_INVALID
+        case "$source_name" in
+            etc/firmware/*|vendor/firmware/*|system/vendor/firmware/*|system/etc/firmware/*) ;;
+            *) fail VENDOR_IMPORT_SPEC_SOURCE_INVALID ;;
+        esac
+        case "$source_name" in *..*|*//*|*/./*) fail VENDOR_IMPORT_SPEC_SOURCE_INVALID ;; esac
+        case "$target_name" in
+            ROMv2_lm_patch_1_0_hdr.bin)
+                [ "$saw_patch_0" -eq 0 ] || fail VENDOR_IMPORT_SPEC_TARGET_DUPLICATE
+                saw_patch_0=1
+                ;;
+            ROMv2_lm_patch_1_1_hdr.bin)
+                [ "$saw_patch_1" -eq 0 ] || fail VENDOR_IMPORT_SPEC_TARGET_DUPLICATE
+                saw_patch_1=1
+                ;;
+            WIFI_RAM_CODE_8163)
+                [ "$saw_wifi" -eq 0 ] || fail VENDOR_IMPORT_SPEC_TARGET_DUPLICATE
+                saw_wifi=1
+                ;;
+            WMT_SOC.cfg)
+                [ "$saw_wmt" -eq 0 ] || fail VENDOR_IMPORT_SPEC_TARGET_DUPLICATE
+                saw_wmt=1
+                ;;
+            *) fail VENDOR_IMPORT_SPEC_TARGET_INVALID ;;
+        esac
+        [ "${source_name##*/}" = "$target_name" ] || fail VENDOR_IMPORT_SPEC_SOURCE_TARGET_MISMATCH
+        count=$((count + 1))
+    done < "$spec_path"
+    [ "$count" -eq 4 ] || fail VENDOR_IMPORT_SPEC_COUNT_INVALID
+    [ "$saw_patch_0" -eq 1 ] && [ "$saw_patch_1" -eq 1 ] && \
+        [ "$saw_wifi" -eq 1 ] && [ "$saw_wmt" -eq 1 ] || \
+        fail VENDOR_IMPORT_SPEC_TARGET_SET_INVALID
+}
+
+validate_enrolled_spec()
+{
+    [ -e "$ENROLLED_SPEC" ] || [ -L "$ENROLLED_SPEC" ] || return 1
+    [ -f "$ENROLLED_SPEC" ] && [ ! -L "$ENROLLED_SPEC" ] || \
+        fail VENDOR_IMPORT_ENROLLED_SPEC_INVALID
+    [ "$(stat -c %a "$ENROLLED_SPEC")" = 600 ] || \
+        fail VENDOR_IMPORT_ENROLLED_SPEC_MODE_INVALID
+    validate_spec_file "$ENROLLED_SPEC"
+    return 0
+}
+
+layout_is_safe()
+{
+    layout=$1
+    old_ifs=$IFS
+    IFS=/
+    current=$SOURCE_ROOT
+    for component in $layout; do
+        current=$current/$component
+        if [ -L "$current" ]; then
+            IFS=$old_ifs
+            return 2
+        fi
+        if [ ! -d "$current" ]; then
+            IFS=$old_ifs
+            return 1
+        fi
+    done
+    IFS=$old_ifs
+    return 0
+}
+
+forced_file_is_compatible()
+{
+    forced_source=$1
+    forced_target=$2
+    [ -f "$forced_source" ] && [ ! -L "$forced_source" ] || return 1
+    forced_size=$(stat -c %s "$forced_source")
+    case "$forced_target" in
+        ROMv2_lm_patch_1_0_hdr.bin)
+            [ "$forced_size" -ge 28 ] && [ "$forced_size" -le 16777216 ] || return 1
+            forced_meta=$(dd if="$forced_source" bs=1 skip=22 count=6 2>/dev/null | od -An -tx1 | tr -d ' \n')
+            [ "$forced_meta" = 8a0022000600 ] || return 1
+            ;;
+        ROMv2_lm_patch_1_1_hdr.bin)
+            [ "$forced_size" -ge 28 ] && [ "$forced_size" -le 16777216 ] || return 1
+            forced_meta=$(dd if="$forced_source" bs=1 skip=22 count=6 2>/dev/null | od -An -tx1 | tr -d ' \n')
+            [ "$forced_meta" = 8a0021000ef0 ] || return 1
+            ;;
+        WIFI_RAM_CODE_8163)
+            [ "$forced_size" -ge 1 ] && [ "$forced_size" -le 16777216 ] || return 1
+            ;;
+        WMT_SOC.cfg)
+            [ "$forced_size" -ge 1 ] && [ "$forced_size" -le 65536 ] || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+layout_matches()
+{
+    candidate_layout=$1
+    candidate_mode=$2
+    candidate_spec=$3
+    while IFS='|' read -r expected_hash expected_size source_name target_name; do
+        [ -n "$expected_hash" ] || continue
+        candidate=$SOURCE_ROOT/$candidate_layout/$target_name
+        [ -f "$candidate" ] && [ ! -L "$candidate" ] || return 1
+        if [ "$candidate_mode" = pinned ]; then
+            if [ "$expected_hash" = per-unit ]; then
+                per_unit_file_ok "$expected_size" "$candidate" || return 1
+            else
+                [ "$(stat -c %s "$candidate")" = "$expected_size" ] || return 1
+                [ "$(sha256sum "$candidate" | awk '{print $1}')" = "$expected_hash" ] || return 1
+            fi
+        else
+            forced_file_is_compatible "$candidate" "$target_name" || return 1
+        fi
+    done < "$candidate_spec"
+    return 0
+}
+
+try_shipped_specs()
+{
+    candidate_layout=$1
+    if [ "$PRODUCT_MODE" -eq 1 ]; then
+        validate_spec_file "$SPEC"
+        if layout_matches "$candidate_layout" pinned "$SPEC"; then
+            ACTIVE_SPEC=$SPEC
+            VERIFICATION=$PRODUCT_VERIFICATION
+            return 0
+        fi
+        return 1
+    fi
+    if [ -n "$SPEC_OVERRIDE" ]; then
+        if layout_matches "$candidate_layout" pinned "$SPEC"; then
+            ACTIVE_SPEC=$SPEC
+            VERIFICATION=hash-pinned
+            return 0
+        fi
+        return 1
+    fi
+
+    found_shipped=0
+    for candidate_spec in "$SPEC_DIR"/mt8163-v181-stock-v*.tsv; do
+        [ -e "$candidate_spec" ] || [ -L "$candidate_spec" ] || continue
+        found_shipped=1
+        validate_spec_file "$candidate_spec"
+        if layout_matches "$candidate_layout" pinned "$candidate_spec"; then
+            ACTIVE_SPEC=$candidate_spec
+            VERIFICATION=hash-pinned
+            return 0
+        fi
+    done
+    [ "$found_shipped" -eq 1 ] || fail VENDOR_IMPORT_SPEC_MISSING
+    return 1
+}
+
+select_source_layout()
+{
+    saw_symlink=0
+    saw_safe_layout=0
+    enrolled_present=0
+    if [ "$PRODUCT_MODE" -eq 0 ] && validate_enrolled_spec; then
+        enrolled_present=1
+    fi
+
+    for candidate_layout in $SOURCE_LAYOUTS; do
+        if layout_is_safe "$candidate_layout"; then
+            saw_safe_layout=1
+            if try_shipped_specs "$candidate_layout"; then
+                SELECTED_LAYOUT=$candidate_layout
+                return 0
+            fi
+            if [ "$enrolled_present" -eq 1 ] && \
+                    layout_matches "$candidate_layout" pinned "$ENROLLED_SPEC"; then
+                ACTIVE_SPEC=$ENROLLED_SPEC
+                SELECTED_LAYOUT=$candidate_layout
+                VERIFICATION=owner-local-enrolled
+                return 0
+            fi
+        else
+            layout_rc=$?
+            [ "$layout_rc" -eq 2 ] && saw_symlink=1
+        fi
+    done
+
+    if [ "$PRODUCT_MODE" -eq 1 ] || spec_has_per_unit "$SPEC"; then
+        if [ "$saw_safe_layout" -eq 0 ] && [ "$saw_symlink" -eq 1 ]; then
+            fail VENDOR_IMPORT_SOURCE_PATH_SYMLINK
+        fi
+        # A per-unit spec cannot be force-imported or enrolled: its calibration
+        # rows have no hash to record, so a set that does not match the pinned
+        # rows is a hard, visible failure.
+        fail VENDOR_IMPORT_PRODUCT_SET_INVALID
+    fi
+
+    if [ "$FORCE_REQUESTED" -eq 1 ]; then
+        for candidate_layout in $SOURCE_LAYOUTS; do
+            if layout_is_safe "$candidate_layout"; then
+                saw_safe_layout=1
+                if layout_matches "$candidate_layout" forced "$SPEC"; then
+                    SELECTED_LAYOUT=$candidate_layout
+                    ACTIVE_SPEC=$SPEC
+                    VERIFICATION=forced-unverified
+                    return 0
+                fi
+            fi
+        done
+    fi
+
+    if [ "$saw_safe_layout" -eq 0 ] && [ "$saw_symlink" -eq 1 ]; then
+        fail VENDOR_IMPORT_SOURCE_PATH_SYMLINK
+    fi
+    if [ "$FORCE_REQUESTED" -eq 1 ]; then
+        fail VENDOR_IMPORT_FORCED_SET_INCOMPATIBLE
+    fi
+
+    # No pinned or enrolled revision matched: the owner's stock ROM is simply a
+    # revision we have not catalogued, or they updated it.  It is their
+    # firmware on their device, so import any complete set that passes the
+    # structural checks, record it as unverified, and enrol it for later boots.
+    for candidate_layout in $SOURCE_LAYOUTS; do
+        if layout_is_safe "$candidate_layout" && \
+                layout_matches "$candidate_layout" forced "$SPEC"; then
+            SELECTED_LAYOUT=$candidate_layout
+            ACTIVE_SPEC=$SPEC
+            VERIFICATION=forced-unverified
+            return 0
+        fi
+    done
+
+    if [ "$enrolled_present" -eq 1 ]; then
+        fail VENDOR_IMPORT_ENROLLED_SET_MISMATCH
+    fi
+    fail VENDOR_IMPORT_NO_HASH_PINNED_SET
+}
+
+verify_assets()
+{
+    verify_root=$1
+    [ -d "$verify_root" ] && [ ! -L "$verify_root" ] || return 1
+    [ "$(stat -c %a "$verify_root")" = 700 ] || return 1
+    [ -f "$verify_root/ASSETS.tsv" ] && [ ! -L "$verify_root/ASSETS.tsv" ] || return 1
+    [ "$(stat -c %a "$verify_root/ASSETS.tsv")" = 600 ] || return 1
+    cmp -s "$ACTIVE_SPEC" "$verify_root/ASSETS.tsv" || return 1
+    while IFS='|' read -r expected_hash expected_size source_name target_name; do
+        [ -n "$expected_hash" ] || continue
+        target=$verify_root/$target_name
+        [ -f "$target" ] && [ ! -L "$target" ] || return 1
+        [ "$(stat -c %a "$target")" = 600 ] || return 1
+        if [ "$expected_hash" = per-unit ]; then
+            per_unit_file_ok "$expected_size" "$target" || return 1
+        else
+            [ "$(stat -c %s "$target")" = "$expected_size" ] || return 1
+            actual_hash=$(sha256sum "$target" | awk '{print $1}')
+            [ "$actual_hash" = "$expected_hash" ] || return 1
+        fi
+    done < "$ACTIVE_SPEC"
+
+    for child in "$verify_root"/* "$verify_root"/.[!.]*; do
+        [ -e "$child" ] || [ -L "$child" ] || continue
+        name=${child##*/}
+        [ "$name" = ASSETS.tsv ] && continue
+        grep -q "|$name$" "$ACTIVE_SPEC" || return 1
+    done
+    return 0
+}
+
+install_runtime_files()
+{
+    [ -d "$FIRMWARE_ROOT" ] && [ ! -L "$FIRMWARE_ROOT" ] || fail VENDOR_IMPORT_FIRMWARE_ROOT_INVALID
+    while IFS='|' read -r expected_hash expected_size source_name target_name; do
+        [ -n "$expected_hash" ] || continue
+        source=$STAGE/$target_name
+        target=$FIRMWARE_ROOT/$target_name
+        temp=$FIRMWARE_ROOT/.$target_name.import.$$
+        if [ "$expected_hash" = per-unit ]; then
+            # Calibration differs per unit.  Keep the strict file/mode checks
+            # but always publish the current stock copy: a repaired or
+            # re-provisioned unit must not keep a stale power table.
+            if [ -e "$target" ] || [ -L "$target" ]; then
+                [ -f "$target" ] && [ ! -L "$target" ] || fail VENDOR_IMPORT_RUNTIME_FILE_COLLISION
+                [ "$(stat -c %a "$target")" = 600 ] || fail VENDOR_IMPORT_RUNTIME_MODE_MISMATCH
+            fi
+            [ ! -e "$temp" ] && [ ! -L "$temp" ] || fail VENDOR_IMPORT_RUNTIME_FILE_COLLISION
+            cp "$source" "$temp"
+            chmod 0600 "$temp"
+            per_unit_file_ok "$expected_size" "$temp" || \
+                fail VENDOR_IMPORT_RUNTIME_SIZE_MISMATCH
+            mv "$temp" "$target"
+            continue
+        fi
+        if [ -e "$target" ] || [ -L "$target" ]; then
+            [ -f "$target" ] && [ ! -L "$target" ] || fail VENDOR_IMPORT_RUNTIME_FILE_COLLISION
+            [ "$(stat -c %a "$target")" = 600 ] || fail VENDOR_IMPORT_RUNTIME_MODE_MISMATCH
+            [ "$(stat -c %s "$target")" = "$expected_size" ] || fail VENDOR_IMPORT_RUNTIME_SIZE_MISMATCH
+            [ "$(sha256sum "$target" | awk '{print $1}')" = "$expected_hash" ] || \
+                fail VENDOR_IMPORT_RUNTIME_HASH_MISMATCH
+            continue
+        fi
+        [ ! -e "$temp" ] && [ ! -L "$temp" ] || fail VENDOR_IMPORT_RUNTIME_FILE_COLLISION
+        cp "$source" "$temp"
+        chmod 0600 "$temp"
+        [ "$(stat -c %s "$temp")" = "$expected_size" ] || fail VENDOR_IMPORT_RUNTIME_SIZE_MISMATCH
+        [ "$(sha256sum "$temp" | awk '{print $1}')" = "$expected_hash" ] || \
+            fail VENDOR_IMPORT_RUNTIME_HASH_MISMATCH
+        mv "$temp" "$target"
+    done < "$ACTIVE_SPEC"
+
+    # The MT8163 WLAN driver asks for the bare WIFI_RAM_CODE.  Only a spec that
+    # stages the MT8163 code needs the alias; product specs use their own names.
+    if ! grep -q '|WIFI_RAM_CODE_8163$' "$ACTIVE_SPEC"; then
+        return 0
+    fi
+    wifi_source=$STAGE/WIFI_RAM_CODE_8163
+    wifi_hash=$(grep '|WIFI_RAM_CODE_8163$' "$ACTIVE_SPEC" | cut -d '|' -f 1)
+    wifi_size=$(grep '|WIFI_RAM_CODE_8163$' "$ACTIVE_SPEC" | cut -d '|' -f 2)
+    [ -n "$wifi_hash" ] && [ -n "$wifi_size" ] || fail VENDOR_IMPORT_WIFI_ALIAS_CONTRACT_INVALID
+    alias=$FIRMWARE_ROOT/WIFI_RAM_CODE
+    temp=$FIRMWARE_ROOT/.WIFI_RAM_CODE.import.$$
+    if [ -e "$alias" ] || [ -L "$alias" ]; then
+        [ -f "$alias" ] && [ ! -L "$alias" ] || fail VENDOR_IMPORT_RUNTIME_FILE_COLLISION
+        [ "$(stat -c %a "$alias")" = 600 ] || fail VENDOR_IMPORT_RUNTIME_MODE_MISMATCH
+        [ "$(stat -c %s "$alias")" = "$wifi_size" ] || fail VENDOR_IMPORT_RUNTIME_SIZE_MISMATCH
+        [ "$(sha256sum "$alias" | awk '{print $1}')" = "$wifi_hash" ] || \
+            fail VENDOR_IMPORT_RUNTIME_HASH_MISMATCH
+        return 0
+    fi
+    cp "$wifi_source" "$temp"
+    chmod 0600 "$temp"
+    [ "$(stat -c %s "$temp")" = "$wifi_size" ] || fail VENDOR_IMPORT_RUNTIME_SIZE_MISMATCH
+    [ "$(sha256sum "$temp" | awk '{print $1}')" = "$wifi_hash" ] || \
+        fail VENDOR_IMPORT_RUNTIME_HASH_MISMATCH
+    mv "$temp" "$alias"
+}
+
+enrol_for_future_boots()
+{
+    [ "$VERIFICATION" = forced-unverified ] || return 0
+    if spec_has_per_unit "$STAGE/ASSETS.tsv"; then
+        fail VENDOR_IMPORT_ENROL_PER_UNIT_UNSUPPORTED
+    fi
+    enrolled_parent=${ENROLLED_SPEC%/*}
+    [ "$enrolled_parent" != "$ENROLLED_SPEC" ] || fail VENDOR_IMPORT_ENROLLED_SPEC_PATH_INVALID
+    [ -d "$enrolled_parent" ] && [ ! -L "$enrolled_parent" ] || \
+        fail VENDOR_IMPORT_ENROLLED_SPEC_PARENT_INVALID
+    if [ -e "$ENROLLED_SPEC" ] || [ -L "$ENROLLED_SPEC" ]; then
+        [ -f "$ENROLLED_SPEC" ] && [ ! -L "$ENROLLED_SPEC" ] || \
+            fail VENDOR_IMPORT_ENROLLED_SPEC_INVALID
+        [ "$(stat -c %a "$ENROLLED_SPEC")" = 600 ] || \
+            fail VENDOR_IMPORT_ENROLLED_SPEC_MODE_INVALID
+    fi
+    enrolled_temp=$enrolled_parent/.vendor-assets.tsv.enrol.$$
+    [ ! -e "$enrolled_temp" ] && [ ! -L "$enrolled_temp" ] || \
+        fail VENDOR_IMPORT_ENROLLED_SPEC_COLLISION
+    cp "$STAGE/ASSETS.tsv" "$enrolled_temp"
+    chmod 0600 "$enrolled_temp"
+    validate_spec_file "$enrolled_temp"
+    # A valid schema is not proof that the stored trust record is the one
+    # the owner accepted. Verify the exact copy before atomic publication.
+    if ! cmp -s "$STAGE/ASSETS.tsv" "$enrolled_temp"; then
+        rm -f "$enrolled_temp"
+        fail VENDOR_IMPORT_ENROLLED_SPEC_COPY_MISMATCH
+    fi
+    sync || fail VENDOR_IMPORT_ENROLLED_SPEC_SYNC_FAILED
+    mv "$enrolled_temp" "$ENROLLED_SPEC" || fail VENDOR_IMPORT_ENROLLED_SPEC_COMMIT_FAILED
+    validate_enrolled_spec || fail VENDOR_IMPORT_ENROLLED_SPEC_INVALID
+    cmp -s "$STAGE/ASSETS.tsv" "$ENROLLED_SPEC" || fail VENDOR_IMPORT_ENROLLED_SPEC_READBACK_MISMATCH
+    sync || fail VENDOR_IMPORT_ENROLLED_SPEC_SYNC_FAILED
+}
+
+load_import_profile
+prepare_status_path || fail VENDOR_IMPORT_STATUS_PATH_UNSAFE
+validate_spec_file "$SPEC"
+write_status
+
+[ -d "$DATA_ROOT" ] && [ ! -L "$DATA_ROOT" ] || fail VENDOR_IMPORT_DATA_ROOT_INVALID
+if [ "$TEST_MODE" != 1 ]; then
+    [ "$DATA_ROOT" = /data ] || fail VENDOR_IMPORT_DATA_ROOT_REJECTED
+    [ "$SPEC_DIR" = /etc/libreecho/vendor-assets ] || fail VENDOR_IMPORT_SPEC_DIR_REJECTED
+    [ "$ENROLLED_SPEC" = /data/libreecho/config/vendor-assets.tsv ] || \
+        fail VENDOR_IMPORT_ENROLLED_SPEC_PATH_INVALID
+    grep -q ' /data ' /proc/mounts 2>/dev/null || fail VENDOR_IMPORT_USERDATA_NOT_MOUNTED
+    [ -b "$SYSTEM_A_DEV" ] || fail VENDOR_IMPORT_SYSTEM_A_DEVICE_MISSING
+    [ -f "$SYSTEM_A_SYSFS/uevent" ] || fail VENDOR_IMPORT_SYSTEM_A_IDENTITY_MISSING
+    grep -qx 'DEVTYPE=partition' "$SYSTEM_A_SYSFS/uevent" || fail VENDOR_IMPORT_SYSTEM_A_IDENTITY_INVALID
+    grep -qx 'PARTNAME=system_a' "$SYSTEM_A_SYSFS/uevent" || fail VENDOR_IMPORT_SYSTEM_A_IDENTITY_INVALID
+    rm -rf "$MOUNT_ROOT"
+    mkdir -p "$MOUNT_ROOT"
+    mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$SYSTEM_A_DEV" "$MOUNT_ROOT" || \
+        fail VENDOR_IMPORT_SYSTEM_A_MOUNT_FAILED
+    MOUNTED=1
+    SOURCE_ROOT=$MOUNT_ROOT
+else
+    [ -n "$SOURCE_ROOT" ] || fail VENDOR_IMPORT_TEST_SOURCE_MISSING
+fi
+
+if [ -e "$FORCE_MARKER" ] || [ -L "$FORCE_MARKER" ]; then
+    [ -f "$FORCE_MARKER" ] && [ ! -L "$FORCE_MARKER" ] || fail VENDOR_IMPORT_FORCE_MARKER_INVALID
+    [ "$(stat -c %a "$FORCE_MARKER")" = 600 ] || fail VENDOR_IMPORT_FORCE_MARKER_MODE_INVALID
+    [ "$(cat "$FORCE_MARKER")" = force-unverified-owner-local-import-v1 ] || \
+        fail VENDOR_IMPORT_FORCE_MARKER_CONTENT_INVALID
+    # Per-unit rows have no hash to record, so there is nothing an enrolment
+    # could verify on a later boot.
+    if spec_has_per_unit "$SPEC"; then
+        fail VENDOR_IMPORT_FORCE_PER_UNIT_UNSUPPORTED
+    fi
+    FORCE_REQUESTED=1
+    rm -f "$FORCE_MARKER"
+fi
+
+[ -d "$SOURCE_ROOT" ] && [ ! -L "$SOURCE_ROOT" ] || fail VENDOR_IMPORT_SOURCE_ROOT_INVALID
+select_source_layout
+
+[ ! -L "$STAGE_PARENT" ] || fail VENDOR_IMPORT_STAGE_PATH_SYMLINK
+if [ -e "$STAGE_PARENT" ]; then
+    [ -d "$STAGE_PARENT" ] || fail VENDOR_IMPORT_STAGE_PATH_INVALID
+    [ "$(stat -c %a "$STAGE_PARENT")" = 700 ] || fail VENDOR_IMPORT_STAGE_MODE_INVALID
+else
+    mkdir "$STAGE_PARENT"
+    chmod 0700 "$STAGE_PARENT"
+    STAGE_PARENT_CREATED=1
+fi
+STAGE=$STAGE_PARENT/.$BUNDLE_ID.import.$$
+[ ! -e "$STAGE" ] && [ ! -L "$STAGE" ] || fail VENDOR_IMPORT_STAGE_COLLISION
+mkdir "$STAGE"
+chmod 0700 "$STAGE"
+
+if [ "$VERIFICATION" = forced-unverified ]; then
+    ACTIVE_SPEC=$STAGE/ASSETS.tsv
+    : > "$ACTIVE_SPEC"
+    chmod 0600 "$ACTIVE_SPEC"
+    while IFS='|' read -r expected_hash expected_size source_name target_name; do
+        [ -n "$expected_hash" ] || continue
+        source=$SOURCE_ROOT/$SELECTED_LAYOUT/$target_name
+        actual_hash=$(sha256sum "$source" | awk '{print $1}')
+        actual_size=$(stat -c %s "$source")
+        printf '%s|%s|%s/%s|%s\n' \
+            "$actual_hash" "$actual_size" "$SELECTED_LAYOUT" "$target_name" "$target_name" >> "$ACTIVE_SPEC"
+    done < "$SPEC"
+    validate_spec_file "$ACTIVE_SPEC"
+fi
+
+while IFS='|' read -r expected_hash expected_size source_name target_name; do
+    [ -n "$expected_hash" ] || continue
+    source=$SOURCE_ROOT/$SELECTED_LAYOUT/$target_name
+    target=$STAGE/$target_name
+    [ -f "$source" ] && [ ! -L "$source" ] || fail VENDOR_IMPORT_SOURCE_FILE_MISSING
+    if [ "$expected_hash" = per-unit ]; then
+        per_unit_file_ok "$expected_size" "$source" || \
+            fail VENDOR_IMPORT_SOURCE_SIZE_MISMATCH
+        cp "$source" "$target"
+        chmod 0600 "$target"
+        per_unit_file_ok "$expected_size" "$target" || \
+            fail VENDOR_IMPORT_COPY_SIZE_MISMATCH
+    else
+        [ "$(stat -c %s "$source")" = "$expected_size" ] || fail VENDOR_IMPORT_SOURCE_SIZE_MISMATCH
+        actual_hash=$(sha256sum "$source" | awk '{print $1}')
+        [ "$actual_hash" = "$expected_hash" ] || fail VENDOR_IMPORT_SOURCE_HASH_MISMATCH
+        cp "$source" "$target"
+        chmod 0600 "$target"
+        [ "$(sha256sum "$target" | awk '{print $1}')" = "$expected_hash" ] || \
+            fail VENDOR_IMPORT_COPY_HASH_MISMATCH
+    fi
+done < "$ACTIVE_SPEC"
+if [ "$ACTIVE_SPEC" != "$STAGE/ASSETS.tsv" ]; then
+    cp "$ACTIVE_SPEC" "$STAGE/ASSETS.tsv"
+fi
+chmod 0600 "$STAGE/ASSETS.tsv"
+verify_assets "$STAGE" || fail VENDOR_IMPORT_STAGE_INVALID
+install_runtime_files
+enrol_for_future_boots
+sync
+if [ "$PRODUCT_MODE" -eq 1 ]; then
+    STATUS_STATE=$PRODUCT_STATUS_STATE
+    STATUS_ERROR=none
+    write_status
+    printf 'VENDOR_IMPORT_PRODUCT_INSTALLED verification=%s source_layout=%s\n' \
+        "$VERIFICATION" "$SELECTED_LAYOUT"
+    exit 0
+fi
+STATUS_STATE=ready
+STATUS_ERROR=none
+write_status
+printf 'VENDOR_IMPORT_INSTALLED_RUNTIME_ONLY verification=%s source_layout=%s\n' \
+    "$VERIFICATION" "$SELECTED_LAYOUT"
