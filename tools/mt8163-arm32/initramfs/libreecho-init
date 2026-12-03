@@ -3518,6 +3518,10 @@ ota_health_confirm_worker()
         echo selected_slot=$selected_slot
         echo epoch=$(date -u +%s)
         echo "failure_log=${failure_log:-none}"
+        # Ties the record to the candidate it was written for, so `status`
+        # can tell a live failure from history once a later install commits.
+        echo "transaction_id=$($BB sed -n 's/^transaction_id=//p' \
+            /data/libreecho/update/pending 2>/dev/null | $BB head -n 1)"
     } > /data/libreecho/update/restart-record.tmp &&
         $BB mv /data/libreecho/update/restart-record.tmp \
             /data/libreecho/update/restart-record

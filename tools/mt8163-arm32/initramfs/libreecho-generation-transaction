@@ -389,11 +389,29 @@ commit() {
         atomic_write "$ROOT/current" printf '%s\n' "$candidate"
     fi
     atomic_write "$ROOT/installed" write_result
+    retire_history
     safe_path "$GENERATIONS/$candidate.pin"
     $BB rm -f "$GENERATIONS/$candidate.pin" || fail generation-unpin
     $BB rm "$PENDING" || fail pending-clear
     sync_file
     gc
+}
+# A commit supersedes any earlier failed candidate.  Keep that evidence -- the
+# fetcher still refuses to re-offer the transaction named in `rolled-back` --
+# but record which rollback this commit superseded, and move the health
+# worker's restart record aside, so `libreecho-update status` reports them as
+# history instead of as the outcome of the update that just committed.
+retire_history() {
+    local tx
+    if [ -f "$ROOT/rolled-back" ] && [ ! -L "$ROOT/rolled-back" ]; then
+        tx=$(value transaction_id "$ROOT/rolled-back")
+        atomic_write "$ROOT/rollback-superseded" printf 'transaction_id=%s\n' "$tx"
+    fi
+    if [ -f "$ROOT/restart-record" ] && [ ! -L "$ROOT/restart-record" ]; then
+        safe_path "$ROOT/restart-record.prev"
+        $BB mv "$ROOT/restart-record" "$ROOT/restart-record.prev" || fail restart-record-retire
+        sync_file
+    fi
 }
 # Converge a fixed-a boot store onto the committed generation before it is
 # activated. The updater copies the running image to BOOT_B before replacing

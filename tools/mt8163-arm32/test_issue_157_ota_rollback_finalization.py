@@ -2620,5 +2620,153 @@ class RollbackFinalizationLauncherBoundary(unittest.TestCase):
         self.assertFalse(fx.fallbacks.exists())
 
 
+
+# --- Status after a later commit: rollback / restart-record history ---
+# 
+UPDATER = HERE / "initramfs/libreecho-update"
+TRANSACTION = HERE / "initramfs/libreecho-generation-transaction"
+STATUS_BUSYBOX = shutil.which("busybox")
+
+
+def top_function(text: str, name: str) -> str:
+    """Return a top-level ``name()`` (brace on its own line or the same line)."""
+    match = re.search(rf"^{re.escape(name)}\(\)\s*\{{\n.*?^\}}\n", text, re.M | re.S)
+    if match is None:
+        raise AssertionError(f"function not found: {name}")
+    return match.group(0)
+
+
+@unittest.skipUnless(STATUS_BUSYBOX and shutil.which("dash"), "needs busybox and dash")
+class StatusHistoryTests(unittest.TestCase):
+    """Run the status helpers against a sandbox update root."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "update"
+        self.root.mkdir()
+        text = UPDATER.read_text()
+        self.prelude = "".join(top_function(text, name) for name in (
+            "record_value", "rollback_superseded", "restart_record_current",
+            "transaction_status"))
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def write(self, name: str, tx: str | None, **extra: str) -> None:
+        lines = [f"{k}={v}" for k, v in extra.items()]
+        if tx is not None:
+            lines.append(f"transaction_id={tx}")
+        (self.root / name).write_text("schema=3\n" + "\n".join(lines) + "\n")
+
+    def status(self) -> str:
+        script = (f'BB={STATUS_BUSYBOX}\nUPDATE_ROOT={self.root}\nPENDING={self.root}/pending\n'
+                  + self.prelude +
+                  'transaction_status\n'
+                  'if restart_record_current; then echo restart_record=1; '
+                  'elif [ -e "$UPDATE_ROOT/restart-record" ] || '
+                  '[ -e "$UPDATE_ROOT/restart-record.prev" ]; then echo restart_record_history=1; fi\n')
+        result = subprocess.run(["dash", "-c", script], capture_output=True,
+                                text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_unsuperseded_rollback_is_still_reported(self) -> None:
+        self.write("rolled-back", "txn-failed")
+        self.write("restart-record", "txn-failed", reason="ota-health-confirm-failed")
+        out = self.status()
+        self.assertIn("ota_transaction_state=rollback", out)
+        self.assertIn("restart_record=1", out)
+
+    def test_superseded_rollback_and_record_are_history(self) -> None:
+        self.write("rolled-back", "txn-failed")
+        self.write("rollback-superseded", "txn-failed")
+        self.write("restart-record.prev", "txn-failed", reason="ota-health-confirm-failed")
+        out = self.status()
+        self.assertIn("ota_transaction_state=none", out)
+        self.assertNotIn("restart_record=1", out)
+        self.assertIn("restart_record_history=1", out)
+
+    def test_a_newer_rollback_is_not_masked_by_an_older_superseded_one(self) -> None:
+        self.write("rolled-back", "txn-new-failure")
+        self.write("rollback-superseded", "txn-old-failure")
+        self.assertIn("ota_transaction_state=rollback", self.status())
+
+    def test_legacy_record_without_transaction_id_is_history(self) -> None:
+        # The candidate is still validating: an old id-less record from an
+        # earlier failure must not read as this candidate's failure.
+        self.write("pending", "txn-candidate", slot="b")
+        self.write("rolled-back", "txn-october")
+        self.write("restart-record", None, reason="ota-health-confirm-failed")
+        out = self.status()
+        self.assertIn("ota_transaction_state=pending", out)
+        self.assertNotIn("restart_record=1", out)
+        self.assertIn("restart_record_history=1", out)
+
+    def test_restart_during_the_pending_candidate_is_current(self) -> None:
+        self.write("pending", "txn-candidate", slot="b")
+        self.write("restart-record", "txn-candidate", reason="ota-health-confirm-failed")
+        self.assertIn("restart_record=1", self.status())
+
+    def test_restart_record_of_another_transaction_is_history(self) -> None:
+        self.write("pending", "txn-candidate", slot="b")
+        self.write("restart-record", "txn-other", reason="ota-health-confirm-failed")
+        self.assertNotIn("restart_record=1", self.status())
+
+
+@unittest.skipUnless(STATUS_BUSYBOX and shutil.which("dash"), "needs busybox and dash")
+class CommitRetiresHistoryTests(unittest.TestCase):
+    """`commit` names the superseded rollback and moves the restart record."""
+
+    def run_retire(self, root: Path) -> subprocess.CompletedProcess[str]:
+        text = TRANSACTION.read_text()
+        value = re.search(r"^value\(\) \{.*\}\n", text, re.M).group(0)
+        script = (f"BB={STATUS_BUSYBOX}\nROOT={root}\n"
+                  "fail() { echo \"FAIL $1\" >&2; exit 1; }\n"
+                  "safe_path() { :; }\nsync_file() { :; }\n"
+                  + value + top_function(text, "atomic_write") + top_function(text, "retire_history")
+                  + "retire_history && echo RETIRED\n")
+        return subprocess.run(["dash", "-c", script], capture_output=True, text=True, timeout=30)
+
+    def test_retire_keeps_evidence_and_marks_it_superseded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "rolled-back").write_text("schema=3\ntransaction_id=txn-failed\n")
+            (root / "restart-record").write_text("schema=1\nreason=ota-health-confirm-failed\n")
+            result = self.run_retire(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((root / "rolled-back").read_text(),
+                             "schema=3\ntransaction_id=txn-failed\n")
+            self.assertEqual((root / "rollback-superseded").read_text(),
+                             "transaction_id=txn-failed\n")
+            self.assertFalse((root / "restart-record").exists())
+            self.assertIn("ota-health-confirm-failed", (root / "restart-record.prev").read_text())
+
+    def test_retire_without_history_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = self.run_retire(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(list(root.iterdir()), [])
+
+
+class StatusHistorySourceContracts(unittest.TestCase):
+    def test_commit_retires_history_after_publishing_installed(self) -> None:
+        commit = top_function(TRANSACTION.read_text(), "commit")
+        self.assertLess(commit.index('atomic_write "$ROOT/installed" write_result'),
+                        commit.index("retire_history"))
+
+    def test_restart_record_names_the_pending_transaction(self) -> None:
+        init = INIT.read_text()
+        start = init.index("echo reason=ota-health-confirm-failed")
+        block = init[start:init.index("restart-record.tmp", start)]
+        self.assertIn("transaction_id=", block)
+        self.assertIn("/data/libreecho/update/pending", block)
+
+    def test_status_prints_the_restart_record_only_when_current(self) -> None:
+        updater = UPDATER.read_text()
+        self.assertIn("if restart_record_current; then", updater)
+        self.assertNotIn('[ ! -r "$UPDATE_ROOT/restart-record" ] ||', updater)
+
+
 if __name__ == "__main__":
     unittest.main()
