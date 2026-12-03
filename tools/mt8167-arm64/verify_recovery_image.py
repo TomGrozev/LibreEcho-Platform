@@ -355,7 +355,9 @@ def validate_initramfs(ramdisk: bytes, manifest: dict[str, Any], target: str,
         if not isinstance(record, dict) or record.get('sha256') != pin:
             fail(f'OTA {name} hash differs from the manifest or caller pin')
         path = str(record.get('path', '')).lstrip('/')
-        shared.require_member(entries, path, pin, 0o755)
+        member = shared.require_member(entries, path, pin, 0o755)
+        if name == 'bootctl' and b'/dev/mmcblk0p12\x00' not in member.data:
+            fail('OTA bootctl was not built with -DLIBREECHO_TARGET_LIDAR')
 
     shared.require_member(entries, 'etc/libreecho/ota-public-key.hex',
                           expected['ota_key'], 0o644)

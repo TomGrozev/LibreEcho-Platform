@@ -123,6 +123,9 @@ IMPORT_PROFILE_PATH = 'etc/libreecho/vendor-assets/import-profile'
 # differently, so the set is fixed and staged executable into this directory.
 LIDAR_HOOKS = HERE / 'initramfs' / 'hooks'
 LIDAR_HOOK_IMAGE_DIR = 'usr/local/lib/libreecho/hooks'
+# Only a bootctl built with -DLIBREECHO_TARGET_LIDAR carries the Lidar GPT
+# contract (partitions_lidar, which has swdl at p12). An MT8163 bootctl has none.
+LIDAR_BOOTCTL_MARKER = b'/dev/mmcblk0p12\x00'
 LIDAR_HOOK_NAMES = (
     'wireless-activate',
     'wireless-post-activate',
@@ -247,6 +250,9 @@ def append_cmdline(cmdline: bytes, extra_cmdline: bytes,
         encoded = suffix.encode('utf-8')
         if b'\x00' in encoded:
             raise BuildError('cmdline append suffix contains a NUL byte')
+        if b'veritykeyid' in encoded:
+            raise BuildError('cmdline append must not carry veritykeyid: the image has no '
+                             'dm-verity metadata')
         combined += b' ' + encoded
     if len(combined) > MAX_CMDLINE_TEXT:
         raise BuildError(f'cmdline overflows the boot header: {len(combined)} > '
@@ -545,6 +551,9 @@ def add_lidar_ota_tools(stage: Path, bootctl: Path, verifier: Path,
         if source.is_symlink() or not source.is_file():
             raise BuildError(f'OTA {name} is not a regular file: {source}')
         data = read(source)
+        if name == 'bootctl' and LIDAR_BOOTCTL_MARKER not in data:
+            raise BuildError('bootctl was not built with -DLIBREECHO_TARGET_LIDAR '
+                             '(no Lidar partition contract)')
         destination = stage / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(data)
