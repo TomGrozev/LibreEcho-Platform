@@ -594,10 +594,14 @@ fi
 
 # The bootloader starts the RGU watchdog before Linux.  A kernel built with a
 # watchdog boot deadline (watchdog.open_timeout) feeds it only until that
-# deadline, so a boot that stalls before reaching here resets, the bootloader
-# counts the failed try and the A/B fallback can happen; ramoops keeps the
-# console log and the pmsg markers across that reset.  Reaching here means
-# userspace is running: take the watchdog over so the deadline does not fire.
+# deadline; unless userspace has taken the watchdog over by then the board
+# resets, the bootloader counts the failed try and the A/B fallback can happen.
+# ramoops keeps the console log and the pmsg markers across that reset, so the
+# slot that boots next can read why this one stalled.
+# The feeder is defined here but started only after the userdata stage (see
+# "Take the boot watchdog over" below): a boot that stalls in this script before
+# userdata is mounted and its boot record written must still reset, or it leaves
+# no trace at all.
 # A kernel without a deadline keeps feeding the watchdog itself, and is left
 # to do so.  Once started, the feeder owns the watchdog: if it dies without its
 # magic close (SIGKILL, a crash), the core keeps the hardware fed only until the
@@ -645,7 +649,6 @@ start_watchdog_feeder()
         return 1
     fi
 }
-start_watchdog_feeder || true
 
 # Production LAN exposure requires a valid WebUI account database even when
 # the optional SSH bundle is absent. Keep this validator aligned with the SSH
@@ -1268,6 +1271,31 @@ if [ "${DATA_MOUNTED:-0}" -eq 1 ]; then
     log "boot-slot:$bh_running:$bh_selected"
 else
     log boot-diagnostics-unavailable
+fi
+
+# Take the boot watchdog over.  Every wait above is bounded and together they
+# stay well inside the kernel's deadline, so reaching here in time means the
+# kernel, this script and the eMMC all work.  With userdata mounted the boot
+# record above is on disk and the OTA health worker judges the rest of the boot.
+# Without userdata the feeder still starts on a slot the bootloader already has
+# as successful: that device stays up for recovery over ADB instead of resetting
+# for ever.  An unconfirmed slot that cannot reach userdata is left to the
+# deadline, so the bootloader counts the try and falls back.
+watchdog_slot_confirmed()
+{
+    wd_slot=$(bh_running_slot)
+    case "$wd_slot" in
+        a|b) ;;
+        *) return 1 ;;
+    esac
+    bh_bootctl
+    [ "$(bh_value "slot_${wd_slot}_success")" = 1 ]
+}
+if [ "${DATA_MOUNTED:-0}" -eq 1 ] || watchdog_slot_confirmed; then
+    start_watchdog_feeder || true
+else
+    log watchdog-feeder-withheld
+    pmsg_marker watchdog-feeder-withheld
 fi
 VENDOR_ASSETS_OK=0
 if [ "${DATA_MOUNTED:-0}" -eq 1 ] &&

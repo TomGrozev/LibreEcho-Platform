@@ -518,19 +518,50 @@ class OtaFailureEvidenceContracts(unittest.TestCase):
 
 class BootWatchdogFeederContracts(unittest.TestCase):
     """A 6.18 kernel stops feeding the boot watchdog at watchdog.open_timeout;
-    libreecho-init must take it over once userspace is running."""
+    libreecho-init must take it over, but only once the boot has got as far
+    as userdata."""
 
     def setUp(self) -> None:
         self.init = INIT.read_text()
         start = self.init.index("start_watchdog_feeder()\n{")
         self.body = self.init[start:self.init.index("\n}\n", start) + 3]
 
-    def test_feeder_starts_early_after_pstore(self) -> None:
-        pstore = self.init.index("if ! setup_pstore; then")
+    def test_feeder_starts_only_after_the_userdata_stage(self) -> None:
+        # A stall anywhere before userdata is mounted and the boot record is
+        # written must still hit the kernel deadline: started earlier, the
+        # feeder kept a stalled candidate alive for hours with no trace.
+        self.assertEqual(self.init.count("start_watchdog_feeder || true"), 1)
+        record = self.init.index("log boot-diagnostics-unavailable")
         call = self.init.index("start_watchdog_feeder || true")
-        started = self.init.index("pmsg_marker init-started")
-        self.assertLess(pstore, call)
-        self.assertLess(call, started)
+        services = self.init.index("VENDOR_ASSETS_OK=0", record)
+        self.assertLess(self.init.index("if userdata_mount; then"), record)
+        self.assertLess(record, call)
+        self.assertLess(call, services)
+
+    def _gate(self, mounted: str, running: str, success: str) -> str:
+        start = self.init.index("watchdog_slot_confirmed()\n{")
+        gate = self.init[start:self.init.index("VENDOR_ASSETS_OK=0", start)]
+        script = (
+            f"DATA_MOUNTED={mounted}\n"
+            f"bh_running_slot() {{ echo {shlex.quote(running)}; }}\n"
+            "bh_bootctl() { :; }\n"
+            f'bh_value() {{ [ "$1" = slot_a_success ] && echo {shlex.quote(success)} || echo 0; }}\n'
+            "start_watchdog_feeder() { echo started; }\n"
+            'log() { echo "log:$*"; }\n'
+            'pmsg_marker() { echo "pmsg:$1"; }\n' + gate
+        )
+        return subprocess.run(["sh", "-c", script], check=True, timeout=10,
+                              capture_output=True, text=True).stdout
+
+    def test_gate_feeds_with_userdata_or_a_confirmed_slot(self) -> None:
+        self.assertEqual(self._gate("1", "a", "0"), "started\n")
+        self.assertEqual(self._gate("0", "a", "1"), "started\n")
+
+    def test_gate_leaves_an_unconfirmed_slot_without_userdata_to_the_deadline(self) -> None:
+        for running, success in (("a", "0"), ("-", "1"), ("a", "-")):
+            out = self._gate("0", running, success)
+            self.assertNotIn("started", out)
+            self.assertIn("pmsg:watchdog-feeder-withheld", out)
 
     def test_feeder_feeds_inside_the_hardware_limit(self) -> None:
         self.assertIn("$BB watchdog -T 60 -t 5 /dev/watchdog0", self.body)
