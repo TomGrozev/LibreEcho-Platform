@@ -476,5 +476,70 @@ class OtaFailureEvidenceContracts(unittest.TestCase):
             self.assertIn("slot_a_tries=0", record)
 
 
+
+class BootWatchdogFeederContracts(unittest.TestCase):
+    """A 6.18 kernel stops feeding the boot watchdog at watchdog.open_timeout;
+    libreecho-init must take it over once userspace is running."""
+
+    def setUp(self) -> None:
+        self.init = INIT.read_text()
+        start = self.init.index("start_watchdog_feeder()\n{")
+        self.body = self.init[start:self.init.index("\n}\n", start) + 3]
+
+    def test_feeder_starts_early_after_pstore(self) -> None:
+        pstore = self.init.index("if ! setup_pstore; then")
+        call = self.init.index("start_watchdog_feeder || true")
+        started = self.init.index("pmsg_marker init-started")
+        self.assertLess(pstore, call)
+        self.assertLess(call, started)
+
+    def test_feeder_feeds_inside_the_hardware_limit(self) -> None:
+        self.assertIn("$BB watchdog -T 60 -t 5 /dev/watchdog0", self.body)
+        self.assertIn("/sys/class/watchdog/watchdog0/dev", self.body)
+        self.assertIn("pmsg_marker watchdog-feeder-started", self.body)
+        # A dead feeder resets the board after its timeout, so the OOM killer
+        # must never pick it.
+        self.assertIn('echo -1000 > "/proc/$pid/oom_score_adj"', self.body)
+
+    def _run(self, open_timeout: str | None) -> tuple[str, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            calls = root / "calls"
+            param = root / "open_timeout"
+            if open_timeout is not None:
+                param.write_text(open_timeout + "\n")
+            bb = root / "bb"
+            bb.write_text(
+                "#!/bin/sh\n"
+                f'printf "%s\\n" "$*" >> {shlex.quote(str(calls))}\n'
+                'case "$1" in cat) shift; exec cat "$@" ;; esac\n'
+                "exit 0\n"
+            )
+            bb.chmod(0o755)
+            body = (self.body
+                    .replace("/sys/module/watchdog/parameters/open_timeout", str(param))
+                    .replace("/sys/class/watchdog/watchdog0/dev", str(root / "absent-dev")))
+            script = (
+                f"BB={shlex.quote(str(bb))}\n"
+                f'log() {{ printf "log:%s\\n" "$*" >> {shlex.quote(str(calls))}; }}\n'
+                f'pmsg_marker() {{ printf "pmsg:%s\\n" "$1" >> {shlex.quote(str(calls))}; }}\n'
+                + body + "start_watchdog_feeder || true\n"
+            )
+            subprocess.run(["sh", "-c", script], check=True, timeout=10)
+            text = calls.read_text() if calls.exists() else ""
+            return text, script
+
+    def test_kernel_without_deadline_is_left_alone(self) -> None:
+        for value in (None, "0"):
+            calls, _ = self._run(value)
+            self.assertIn("log:watchdog-feeder-not-needed", calls)
+            self.assertNotIn("watchdog -T", calls)
+
+    def test_missing_device_is_reported_not_fatal(self) -> None:
+        calls, _ = self._run("180")
+        self.assertIn("pmsg:watchdog-node-unavailable", calls)
+        self.assertNotIn("watchdog -T", calls)
+
+
 if __name__ == "__main__":
     unittest.main()
