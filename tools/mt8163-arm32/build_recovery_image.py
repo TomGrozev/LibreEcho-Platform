@@ -61,12 +61,12 @@ EVT_PADDED_SIZE = 0x10000
 ZIMAGE_MAGIC = 0x016F2818
 
 STOCK_EVT_SHA256 = "f44630ba28f503dd7503bc7cffa2ee96a319acf2f58f1456bb6f5ff23d57dee1"
-RECOVERY_INIT_SHA256 = "038a395325cddd0486c0ed2a5763e909629fdfc4dc3b2156162da2ef73948719"
+RECOVERY_INIT_SHA256 = "84b570561a611cc3e5acf976609cc0558b839294be155945ba1fd35f4897aeb4"
 BOOT_ENVELOPE_SHA256 = "e83e11b9ef8338cf3262144870790d2b005df16baf4d119849658943e64bbf7a"
 PROVEN_ZIMAGE_SHA256 = "4e144959eb0ffaee91b37d05a0f871863a74f4abb1bad0474c2fec358d5176a6"
 PROVEN_SYSTEM_MAP_SHA256 = "527292112edd28e8facf2998eefe2224b08a05b193efc73634cd998e9113ba95"
 CONNECTIVITY_BUNDLE_ID = "mt8163-v181-stock-v1"
-CONNECTIVITY_IMPORTER_SHA256 = "a4c30c740899c889886cfc9aba9d1e8a81164d422d042e5ec85f88aef3ff6b5c"
+CONNECTIVITY_IMPORTER_SHA256 = "2bf985a61f1a3b1a8cd3e28a4738743894dd6b85b9305e2adb9a3e17d1f07305"
 WPA_SUPPLICANT_VERSION = "2.10"
 WPA_SOURCE_SHA256 = "20df7ae5154b3830355f8ab4269123a87affdea59fe74fe9292a91d0d7e17b2f"
 WPA_SOURCE_URL = "https://w1.fi/releases/wpa_supplicant-2.10.tar.gz"
@@ -1164,19 +1164,34 @@ def validate_ui_startup_contract(bundle: Path) -> None:
             "etc/init.d/libreecho-web.init",
             (
                 "STARTUP_READY_TIMEOUT_TICKS=${STARTUP_READY_TIMEOUT_TICKS:-600}",
+                "STARTUP_READY_SLOW_DELAY=${STARTUP_READY_SLOW_DELAY:-1}",
                 "BT_READY_PATH=${BT_READY_PATH:-/run/libreecho/bluetooth-ready}",
+                "ESPHOMED_PIDFILE=${LIBREECHO_ESPHOMED_PIDFILE:-/var/run/libreecho-esphomed.pid}",
+                "ESPHOME_STATUS_FILE=${LIBREECHO_ESPHOME_STATUS_FILE:-/run/libreecho/esphome-status.json}",
+                "ESPHOMED_DAEMON=${LIBREECHO_ESPHOMED_DAEMON:-/usr/local/sbin/libreecho-esphomed}",
+                "ESPHOME_PORT=${LIBREECHO_ESPHOME_PORT:-6053}",
+                "integration_state()",
+                "default=$2",
+                "''|*[!0-9]*) printf '%s\\n' \"$default\" ;;",
                 "bluetooth_integration_state()",
                 "bluetooth_ready()",
-                "airplay_integration_state()",
+                "feature_policy()",
+                "service_alive()",
                 "startup_services_ready()",
+                "esphome_service_ready()",
                 "for socket in network audio mic led; do",
-                "case \"$(airplay_integration_state)\" in",
-                "pidfile=/var/run/libreecho-airplayd.pid",
-                "[ -S /run/libreecho/airplay.sock ] || return 1",
+                "case \"$(integration_state 16 enabled)\" in",
+                "service_alive airplayd || return 1",
+                "if [ \"$(feature_policy)\" = community-noncommercial ]; then",
+                "service_alive waked || return 1",
                 "case \"$(bluetooth_integration_state)\" in",
                 "disabled) ;;",
                 "enabled)",
-                '[ -f "$BT_READY_PATH" ]',
+                'bluetooth_ready || return 1',
+                "for service in sttd ttsd agentd; do",
+                "for socket in stt tts agent; do",
+                "if [ \"$(integration_state 1 disabled)\" = enabled ]; then",
+                '"$ESPHOMED_DAEMON" --health-check "$ESPHOMED_PIDFILE" "$ESPHOME_STATUS_FILE"',
                 "mark_startup_ready()",
                 "count=0",
                 "while :; do",
@@ -1184,11 +1199,11 @@ def validate_ui_startup_contract(bundle: Path) -> None:
                 'tmp="$STARTUP_READY.tmp"',
                 "printf 'schema=1\\n' >\"$tmp\"",
                 'mv -f "$tmp" "$STARTUP_READY"',
-                "sleep 0.1",
+                'if [ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ]; then',
                 "count=$((count + 1))",
-                '[ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ] || count=0',
-                '[ -S "/run/libreecho/$socket.sock" ] || return 1',
-                "start_service\n        mark_startup_ready >/dev/null 2>&1 &",
+                "sleep 0.1",
+                'sleep "$STARTUP_READY_SLOW_DELAY"',
+                "mark_startup_ready >/dev/null 2>&1 &",
             ),
         ),
         (
@@ -1289,6 +1304,21 @@ def validate_ui_startup_contract(bundle: Path) -> None:
                     raise SystemExit(
                         f"ERROR: UI startup Bluetooth contract missing {marker!r}"
                     )
+            ordered_startup = (
+                'case "$(integration_state 16 enabled)" in',
+                "service_alive airplayd || return 1",
+                'if [ "$(feature_policy)" = community-noncommercial ]; then',
+                "service_alive waked || return 1",
+                'case "$(bluetooth_integration_state)" in',
+                'if [ "$(integration_state 1 disabled)" = enabled ]; then',
+                "esphome_service_ready",
+                "for service in sttd ttsd agentd; do",
+            )
+            startup_positions = [startup_body.index(marker) for marker in ordered_startup]
+            if startup_positions != sorted(startup_positions):
+                raise SystemExit(
+                    "ERROR: UI startup optional-integration ordering is invalid"
+                )
             dispatch_start = text.index('case "${1:-}" in')
             readiness_body = text[readiness_start:dispatch_start]
             ordered = (
@@ -1299,9 +1329,10 @@ def validate_ui_startup_contract(bundle: Path) -> None:
                 'tmp="$STARTUP_READY.tmp"',
                 "printf 'schema=1\\n' >\"$tmp\"",
                 'mv -f "$tmp" "$STARTUP_READY"',
-                "sleep 0.1",
+                'if [ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ]; then',
                 "count=$((count + 1))",
-                '[ "$count" -lt "$STARTUP_READY_TIMEOUT_TICKS" ] || count=0',
+                "sleep 0.1",
+                'sleep "$STARTUP_READY_SLOW_DELAY"',
             )
             positions = [readiness_body.index(marker) for marker in ordered]
             if positions != sorted(positions):

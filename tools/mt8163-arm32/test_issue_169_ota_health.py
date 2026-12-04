@@ -145,6 +145,7 @@ class OtaFailureEvidenceContracts(unittest.TestCase):
             (["ERROR:update_directory_failed"], "ota-confirm:ERROR:update_directory_failed"),
             (["ERROR:boot_control_target"], "ota-confirm:ERROR:boot_control_target"),
             (["ERROR:boot_target_identity"], "ota-confirm:ERROR:boot_target_identity"),
+            (["ERROR:feature_target_not_ready"], "ota-confirm:ERROR:feature_target_not_ready"),
             (["ERROR:state_write_failed"], "ota-confirm:ERROR:state_write_failed"),
             (["ERROR:state_commit_failed"], "ota-confirm:ERROR:state_commit_failed"),
             (["ERROR:pending_feature_policy"], "ota-confirm:ERROR:pending_feature_policy"),
@@ -475,23 +476,92 @@ class OtaFailureEvidenceContracts(unittest.TestCase):
             self.assertIn("selected_slot=b", record)
             self.assertIn("slot_a_tries=0", record)
 
+    def test_failure_retention_keeps_the_record_this_boot_wrote(self) -> None:
+        """No RTC: every boot starts at 1970, so mtime cannot order records.
+
+        Seeded records carry a newer mtime than the one this run writes, which
+        is exactly what a reset clock produces.  Pruning must therefore happen
+        before the write; otherwise `ls -t` deletes the new record at once.
+        """
+        busybox = shutil.which("busybox") or "busybox"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outdir = root / "update"
+            outdir.mkdir()
+            for name in ("failure-229-1.log", "failure-235-1.log",
+                         "failure-236-1.log"):
+                (outdir / name).write_text("old\n")
+                # Newer than "now": the record written by this run sorts last.
+                os.utime(outdir / name, (2_000_000_000, 2_000_000_000))
+            script = (
+                f"BB={shlex.quote(busybox)}\n"
+                f"FAILURE_LOG_DIR={shlex.quote(str(outdir))}\n"
+                f"INIT_LOG={shlex.quote(str(root / 'init.log'))}\n"
+                f"LIBREECHO_CMDLINE_FILE={shlex.quote(str(root / 'absent-cmdline'))}\n"
+                "LIBREECHO_BOOTCTL_TOOL=" + shlex.quote(str(root / "absent-bootctl")) + "\n"
+                + shell_function(self.init, "sanitize_failure_text")
+                + shell_function(self.init, "persist_failure_log")
+                + "persist_failure_log ota-health-confirm-failed detail\n"
+            )
+            result = subprocess.run(
+                [busybox, "sh", "-c", script], text=True, capture_output=True
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            written = outdir / result.stdout.strip()
+            self.assertTrue(written.is_file(), result.stdout)
+            records = sorted(p.name for p in outdir.glob("failure-*.log"))
+            self.assertEqual(len(records), 3)
+            self.assertIn(written.name, records)
+            self.assertIn("reason=ota-health-confirm-failed", written.read_text())
+
 
 
 class BootWatchdogFeederContracts(unittest.TestCase):
     """A 6.18 kernel stops feeding the boot watchdog at watchdog.open_timeout;
-    libreecho-init must take it over once userspace is running."""
+    libreecho-init must take it over, but only once the boot has got as far
+    as userdata."""
 
     def setUp(self) -> None:
         self.init = INIT.read_text()
         start = self.init.index("start_watchdog_feeder()\n{")
         self.body = self.init[start:self.init.index("\n}\n", start) + 3]
 
-    def test_feeder_starts_early_after_pstore(self) -> None:
-        pstore = self.init.index("if ! setup_pstore; then")
+    def test_feeder_starts_only_after_the_userdata_stage(self) -> None:
+        # A stall anywhere before userdata is mounted and the boot record is
+        # written must still hit the kernel deadline: started earlier, the
+        # feeder kept a stalled candidate alive for hours with no trace.
+        self.assertEqual(self.init.count("start_watchdog_feeder || true"), 1)
+        record = self.init.index("log boot-diagnostics-unavailable")
         call = self.init.index("start_watchdog_feeder || true")
-        started = self.init.index("pmsg_marker init-started")
-        self.assertLess(pstore, call)
-        self.assertLess(call, started)
+        services = self.init.index("VENDOR_ASSETS_OK=0", record)
+        self.assertLess(self.init.index("if userdata_mount; then"), record)
+        self.assertLess(record, call)
+        self.assertLess(call, services)
+
+    def _gate(self, mounted: str, running: str, success: str) -> str:
+        start = self.init.index("watchdog_slot_confirmed()\n{")
+        gate = self.init[start:self.init.index("VENDOR_ASSETS_OK=0", start)]
+        script = (
+            f"DATA_MOUNTED={mounted}\n"
+            f"bh_running_slot() {{ echo {shlex.quote(running)}; }}\n"
+            "bh_bootctl() { :; }\n"
+            f'bh_value() {{ [ "$1" = slot_a_success ] && echo {shlex.quote(success)} || echo 0; }}\n'
+            "start_watchdog_feeder() { echo started; }\n"
+            'log() { echo "log:$*"; }\n'
+            'pmsg_marker() { echo "pmsg:$1"; }\n' + gate
+        )
+        return subprocess.run(["sh", "-c", script], check=True, timeout=10,
+                              capture_output=True, text=True).stdout
+
+    def test_gate_feeds_with_userdata_or_a_confirmed_slot(self) -> None:
+        self.assertEqual(self._gate("1", "a", "0"), "started\n")
+        self.assertEqual(self._gate("0", "a", "1"), "started\n")
+
+    def test_gate_leaves_an_unconfirmed_slot_without_userdata_to_the_deadline(self) -> None:
+        for running, success in (("a", "0"), ("-", "1"), ("a", "-")):
+            out = self._gate("0", running, success)
+            self.assertNotIn("started", out)
+            self.assertIn("pmsg:watchdog-feeder-withheld", out)
 
     def test_feeder_feeds_inside_the_hardware_limit(self) -> None:
         self.assertIn("$BB watchdog -T 60 -t 5 /dev/watchdog0", self.body)

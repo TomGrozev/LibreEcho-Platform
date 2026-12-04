@@ -306,7 +306,8 @@ def main():
     # audiod could update the codec after the initial prepare check.
     engine = (HERE / "audio_engine.c").read_text()
     assert "if (!playback_start_failed && power_output_controls(card) < 0)" in engine
-    assert "if (started < 0 || verify_codec_reference(card) < 0 ||\n\t\t\t\t    unmute_output_controls(card) < 0)" in engine
+    assert "(!unmuted && (verify_codec_reference(card) < 0 ||\n\t\t\t\t\t\t  unmute_output_controls(card) < 0))" in engine
+    assert "verify_codec_reference(card) < 0 ||\n\t\t\t\t\t    unmute_output_controls(card) < 0)\n\t\t\t\t\t\tstarted = -1;" in engine
     with tempfile.TemporaryDirectory(prefix="le-airplay-session-") as tmp:
         root = Path(tmp)
         (root / "tinyalsa").mkdir()

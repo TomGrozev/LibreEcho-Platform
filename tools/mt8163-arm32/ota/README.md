@@ -333,6 +333,15 @@ system, not from signed URL or manifest metadata alone:
 `feature_<id>_candidate_manifest_sha256`, and
 `feature_<id>_candidate_daemon_sha256`.
 
+`rollback` and the health worker's `restart_record=1` block describe the latest
+failed candidate only until a later install commits. The commit records the
+superseded rollback in `rollback-superseded` (the `rolled-back` record stays,
+so the fetcher still refuses that candidate) and moves `restart-record` to
+`restart-record.prev`. From then on status reports
+`ota_transaction_state=none` and `restart_record_history=1`. A restart record
+counts as current only when its `transaction_id` is the pending candidate's or
+the unsuperseded rollback's; records without one are history.
+
 The UI/API currently has no fields for the pre-confirm evidence itself. The
 missing fields are: `candidate_boot_sha256`, `candidate_manifest_sha256`,
 `candidate_manifest_sig_sha256`, `candidate_mount_state`,

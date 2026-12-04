@@ -114,6 +114,23 @@ class UpdaterTests(grammar.SignedFixture):
             for path, name in ((p, 'manifest'), (sig, 'manifest.sig'), (self.root / 'boot.img', 'boot.img')): tar.add(path, arcname=name)
         return package, generations
 
+    def test_install_without_assembled_generation_reports_not_assembled(self):
+        # A manual upload of a signed v3 package the device never fetched has
+        # no generation. That must not be reported as a manifest mismatch.
+        p, sig = self.signed(self.text)
+        (self.root / 'boot.img').write_bytes(self.boot)
+        package = self.root / 'package.tar'
+        with tarfile.open(package, 'w') as tar:
+            for path, name in ((p, 'manifest'), (sig, 'manifest.sig'), (self.root / 'boot.img', 'boot.img')):
+                tar.add(path, arcname=name)
+        self.env['GENERATIONS'] = str(self.data / 'libreecho/generations')
+        script = self.script('install_package "$1"')
+        result = subprocess.run(['/bin/busybox', 'sh', str(script), str(package)], env=self.env,
+                                capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('ERROR:generation_not_assembled', result.stderr)
+        self.assertNotIn('generation_manifest_mismatch', result.stderr)
+
     def test_early_install_failure_releases_assembled_pin_only(self):
         package, generations = self.assembled_package()
         other = generations / 'other-target.pin'; other.write_text('other-target\n')

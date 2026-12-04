@@ -536,7 +536,11 @@ class RadarTreeDiffTests(unittest.TestCase):
     # bytes are pinned to that exact reviewed commit instead of ESPHome's.
     # Re-reviewed again for 0.14.6 (Platform #322): Home Assistant voice mode
     # keeps ttsd, so reminders and the announce action can speak.
-    PINNED_COMMIT = {'usr/local/sbin/libreecho-reconcile-features': 'd71439068144a110d518ff2f0f8d2dfe7a8234a0'}
+    # Re-reviewed for 0.15.0 and 0.14.7 (Lidar port #394): a failed voice topology no
+    # longer stops the persisted features (a failed stop of the other voice
+    # graph holds wakeword/stt/assistant), and start-failure copies on /data
+    # are capped, private and sanitised.
+    PINNED_COMMIT = {'usr/local/sbin/libreecho-reconcile-features': 'fe0dfd8130174b564c18313111013b55ced168c8'}
 
     @staticmethod
     def tree(stage):
@@ -653,8 +657,10 @@ class RadarTreeDiffTests(unittest.TestCase):
             # OTA v3 moved feature payload mounting to the generation. The
             # reviewed v3 startup contract is pinned to its exact source.
             # The saved-SSH-switch change (activation contract and persistent
-            # host key) edits add_ssh_bundle; pin its reviewed source too.
-            v3_reviewed = {'validate_ui_startup_contract': '8dd95bb9682fe8ddddc2f746a875354b76bb19af2bbefbcc2818d618ed0e18de',
+            # host key) edits add_ssh_bundle; pin its reviewed source too. The
+            # startup contract was re-reviewed for the configured-topology gate
+            # (AirPlay default kept, 0.1 s probe for 60 s, then 1 s).
+            v3_reviewed = {'validate_ui_startup_contract': '057cec9bafb61e7c9c69422729b4903356e39cc588e60fe67ae892c0de7e48b5',
                            'add_ssh_bundle': 'b82b051f1e05d650aa5ac9387c7f1ed46b14e0ca3db86b7b1083382b57a976c1'}
             for name, digest in v3_reviewed.items():
                 self.assertEqual(hashlib.sha256(new_functions[name].encode()).hexdigest(), digest, name)

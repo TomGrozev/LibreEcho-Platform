@@ -106,7 +106,9 @@ remove_path() {
 }
 
 # These are known development/evidence locations.  They are not user data and
-# are intentionally not made part of the production contract.
+# are intentionally not made part of the production contract.  libreecho/logs
+# is not here: the reconciler preserves failure logs there (capped per service
+# per boot and to four copies), and they are the evidence a rollback needs.
 for path in \
     "$DATA_ROOT/local" \
     "$DATA_ROOT/tts-stage" \
@@ -118,7 +120,6 @@ for path in \
     "$DATA_ROOT/test" \
     "$DATA_ROOT/testing" \
     "$DATA_ROOT/android" \
-    "$DATA_ROOT/libreecho/logs" \
     "$DATA_ROOT/libreecho/evidence" \
     "$DATA_ROOT/libreecho/captures" \
     "$DATA_ROOT/libreecho/audio-captures" \
@@ -132,6 +133,13 @@ for path in \
     "$DATA_ROOT/libreecho/payloads"; do
     remove_path "$path"
 done
+# Kept only as a plain directory.  A symlink or a file in its place was removed
+# here before and still is, so the contract check below does not fail on it and
+# the reconciler's copies cannot be written through a link out of /data.
+LOGS_ROOT="$DATA_ROOT/libreecho/logs"
+if [ -L "$LOGS_ROOT" ] || { [ -e "$LOGS_ROOT" ] && [ ! -d "$LOGS_ROOT" ]; }; then
+    remove_path "$LOGS_ROOT"
+fi
 
 # A .previous payload was produced by the old feature stager.  It is not an
 # OTA rollback artifact: A/B rollback is the boot slot, while feature payloads
@@ -274,7 +282,7 @@ if [ -L "$LOCAL_ROOT" ] || { [ -e "$LOCAL_ROOT" ] && [ ! -d "$LOCAL_ROOT" ]; }; 
 fi
 CHECK_SKIP=$LOCAL_ROOT
 check_children "$DATA_ROOT/libreecho" config secrets features update data-manifest.json \
-    generations incoming local
+    generations incoming local logs
 CHECK_SKIP=
 for v3_directory in "$DATA_ROOT/libreecho/generations" "$DATA_ROOT/libreecho/incoming"; do
     if [ -e "$v3_directory" ] || [ -L "$v3_directory" ]; then
@@ -313,7 +321,7 @@ check_children "$DATA_ROOT/libreecho/secrets" openai-codex.json
 
 check_children "$DATA_ROOT/libreecho/update" \
     channel incoming staging state pending installed rolled-back check-status \
-    automatic-updates install.lock bootctl.confirm bootctl.confirmed feature-commit committed-manifest committed-manifest.sig restart-record first-install.pending \
+    automatic-updates install.lock bootctl.confirm bootctl.confirmed feature-commit committed-manifest committed-manifest.sig restart-record restart-record.prev rollback-superseded first-install.pending \
     first-install.confirmed boot-health boot-count boot-history \
     current previous generation.lock asset-cache fetch.lock ota.log ota.log.1 \
     config-status features-status transaction-slot \
