@@ -62,6 +62,22 @@ PATH=/bin:/sbin:/system/bin
 export PATH
 umask 022
 
+# Product-specific behaviour enters the shared control plane only as a named
+# hook file in the image's hook directory.  A hook runs in a subshell of init,
+# so its exit, a syntax error or a failing command cannot end PID 1.  It still
+# shares log() and BB; it does not inherit init's variables, so state a later
+# hook needs must go through a file, for example under /run.  Its status
+# becomes le_hook's status.  Status 1 means "this image has no such hook";
+# every call site then runs the shared default, so hooks reserve 1 for that
+# purpose.
+LE_HOOK_DIR=${LE_HOOK_DIR:-/usr/local/lib/libreecho/hooks}
+le_hook()
+{
+    le_hook_file=$LE_HOOK_DIR/$1
+    [ -f "$le_hook_file" ] || return 1
+    ( . "$le_hook_file" )
+}
+
 # Service profile is immutable image policy, never userdata policy.  Missing or
 # invalid content falls back to the bounded diagnostic graph.
 SERVICE_PROFILE_VALUE=$($BB cat /etc/libreecho/service-profile 2>/dev/null)
@@ -324,7 +340,7 @@ bh_skipped()
 # Keep this bounded loader inline: no extra staged runtime file is required.
 load_image_target()
 {
-    local target_file=/etc/libreecho/target target_count
+    local target_file=/etc/libreecho/target target_count slug_count default_slug
     TARGET_ID=
     TARGET_SLUG=
     if [ ! -e "$target_file" ] && [ ! -L "$target_file" ]; then
@@ -336,11 +352,21 @@ load_image_target()
     [ -f "$target_file" ] && [ ! -L "$target_file" ] && [ -r "$target_file" ] || return 1
     target_count=$($BB grep -c '^target_id=' "$target_file")
     [ "$target_count" = 1 ] || return 1
+    slug_count=$($BB grep -c '^release_slug=' "$target_file")
+    [ "$slug_count" -le 1 ] || return 1
     TARGET_ID=$($BB sed -n 's/^target_id=//p' "$target_file")
+    TARGET_SLUG=$($BB sed -n 's/^release_slug=//p' "$target_file")
+    # target_id is checked whether or not release_slug is present: a present
+    # slug only overrides the historic slug of a known target.
     case "$TARGET_ID" in
-        radar_puffin) TARGET_SLUG=radar-puffin ;;
-        biscuit) TARGET_SLUG=biscuit ;;
-        *) TARGET_ID=; return 1 ;;
+        radar_puffin) default_slug=radar-puffin ;;
+        biscuit) default_slug=biscuit ;;
+        lidar) default_slug=lidar ;;
+        *) TARGET_ID=; TARGET_SLUG=; return 1 ;;
+    esac
+    case "$TARGET_SLUG" in
+        '') TARGET_SLUG=$default_slug ;;
+        *[!a-z0-9-]*) TARGET_ID=; TARGET_SLUG=; return 1 ;;
     esac
 }
 
@@ -1298,13 +1324,28 @@ else
     pmsg_marker watchdog-feeder-withheld
 fi
 VENDOR_ASSETS_OK=0
-if [ "${DATA_MOUNTED:-0}" -eq 1 ] &&
-        [ -x /usr/local/sbin/libreecho-vendor-import ] &&
-        [ -x /sbin/wmt_configure ] &&
+# The importer reads the owner's stock system_a and selects the firmware family
+# from /etc/libreecho/target.  The wmt helpers only exist for the MT8163 stack,
+# so their presence gates the shared path; an image whose importer needs no
+# helper for its own firmware layout ships a vendor-import-ready hook instead.
+# A target file this loader cannot map leaves TARGET_ID empty.  The `|| true`
+# keeps boot going; the OTA loaders then refuse to act on an unmapped target.
+load_image_target || true
+vendor_tools_present=0
+if [ -x /sbin/wmt_configure ] &&
         [ -x /sbin/wmt_responder ] &&
         [ -x /sbin/wmt_bt_on ] &&
         [ -x /sbin/wmt_stock_compat ] &&
         [ -x /sbin/wmt_launcher ]; then
+    vendor_tools_present=1
+fi
+vendor_import_ready=0
+if [ "$vendor_tools_present" -eq 1 ] || le_hook vendor-import-ready; then
+    vendor_import_ready=1
+fi
+if [ "${DATA_MOUNTED:-0}" -eq 1 ] &&
+        [ -x /usr/local/sbin/libreecho-vendor-import ] &&
+        [ "$vendor_import_ready" -eq 1 ]; then
     if DATA_ROOT=/data /usr/local/sbin/libreecho-vendor-import \
             >/tmp/vendor-import.log 2>&1; then
         VENDOR_ASSETS_OK=1
@@ -1550,6 +1591,12 @@ start_wifi_network_sequence()
             log wifi-profile-record-failed
         fi
     fi
+    # A product may activate its own wireless stack instead of the shared WMT
+    # choreography.  The hook returns 1 when absent, 0 when it handled the
+    # activation, or another status to stop the worker with that status.
+    le_hook wireless-activate
+    activate_rc=$?
+    if [ "$activate_rc" -eq 1 ]; then
     # This is the proven manual choreography from session e8c21eb3bbae:
     # stock-compatible configure-only init, stale-launcher cleanup, exactly one
     # one-shot command responder, then one timed Wi-Fi function-on write.  Do
@@ -1602,12 +1649,21 @@ start_wifi_network_sequence()
     log "wifi-launcher-rc:$responder_rc"
     [ "$responder_rc" -eq 0 ] || { log wifi-launcher-failed; return 1; }
     [ "$wifi_on_rc" -eq 0 ] || { log wifi-function-on-failed; return "$wifi_on_rc"; }
+    elif [ "$activate_rc" -ne 0 ]; then
+        return "$activate_rc"
+    fi
     i=0
     while [ "$i" -lt 30 ] && [ ! -e /sys/class/net/wlan0 ]; do
         $BB sleep 1
         i=$((i + 1))
     done
-    [ -e /sys/class/net/wlan0 ] || { log wlan0-registration-timeout; return 1; }
+    if [ ! -e /sys/class/net/wlan0 ]; then
+        log wlan0-registration-timeout
+        # Without wlan0 the post-activation hook still has to run: it
+        # rebinds Bluetooth that wireless-activate released.
+        le_hook wireless-post-activate
+        return 1
+    fi
     # wlan0 now exists: record the boot-scoped radio-ready marker the recovery
     # service graph waits on before it starts networkd (see
     # recovery_radio_ready_wait).  Harmless on an ordinary boot.
@@ -1617,6 +1673,9 @@ start_wifi_network_sequence()
     else
         log wlan0-ready-record-failed
     fi
+    # A wireless activation hook may have released a function so wlan0 could
+    # appear; the matching post-activation hook resumes it now.
+    le_hook wireless-post-activate
     # Recovery boot: the driver is up and wlan0 exists for the AP probe and
     # hostapd, but the portal owns the radio, so never start the client
     # supplicant here (see recovery_owns_radio above).
@@ -3539,7 +3598,14 @@ ota_health_confirm_worker()
         while [ "$attempt" -lt 6 ] && [ "$passed" -lt 3 ]; do
             attempt=$((attempt + 1))
             probe_ok=1
-            if ! $BB grep -q ' /data ' /proc/mounts 2>/dev/null; then
+            if ! load_image_target; then
+                # /etc/libreecho/target names a target this parser cannot map
+                # (the v0.2.30 identity break). A slot whose identity cannot be
+                # resolved must never become permanent, whatever the rest of
+                # the recovery plane reports.
+                last_check=target-identity
+                probe_ok=0
+            elif ! $BB grep -q ' /data ' /proc/mounts 2>/dev/null; then
                 last_check=data-mount
                 probe_ok=0
             elif [ "$adbd_tcp_configured" -eq 1 ] && ! adb_tcp_ready; then

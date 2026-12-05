@@ -8,7 +8,7 @@ import test_ota_v3_manifest as grammar
 TOOLS = grammar.TOOLS
 
 
-class UpdaterTests(grammar.SignedFixture):
+class UpdaterFixture(grammar.SignedFixture):
     def setUp(self):
         super().setUp()
         self.data = self.root / 'data'
@@ -31,6 +31,11 @@ class UpdaterTests(grammar.SignedFixture):
         script.write_text(source)
         return script
 
+    def control_file(self, name):
+        return self.update / name
+
+
+class UpdaterTests(UpdaterFixture):
     def inspect(self, text):
         p, sig = self.signed(text)
         (self.root / 'boot.img').write_bytes(self.boot)
@@ -282,9 +287,6 @@ class UpdaterTests(grammar.SignedFixture):
         result, check = self.confirm_with_check_status(self.CHECK_RECORD.format('reboot-pending'), transaction_rc=1)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(check.read_text(), self.CHECK_RECORD.format('reboot-pending'))
-
-    def control_file(self, name):
-        return self.update / name
 
     def test_fetch_download_path_calls_generation_builder(self):
         source = (TOOLS / 'initramfs/libreecho-update-fetch').read_text()

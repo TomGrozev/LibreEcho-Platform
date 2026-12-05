@@ -944,7 +944,12 @@ class SourceTests(unittest.TestCase):
         self.assertIn("CONFIG_DRIVER_NL80211=y", config)
         self.assertIn("CONFIG_LIBNL32=y", config)
         self.assertIn("CONFIG_DRIVER_WEXT=y", config)
+        self.assertNotIn("CONFIG_BGSCAN_SIMPLE=y", config)
+        self.assertIn("le_hook wifi-profile-repair", wifi)
+        self.assertNotIn("bgscan", wifi)
+        self.assertNotIn("lidar", wifi)
         self.assertIn("--libnl-archive FILE", builder)
+        self.assertIn("--config FILE", builder)
         self.assertIn("libnl_source_sha256", builder)
         self.assertIn('LIBNL_INC="$libnl_src/include"', builder)
         self.assertIn(
@@ -4494,12 +4499,15 @@ start_feature_service_if_enabled
         separate wrapper partitions. Both must validate, the Amonet set must be tried
         first so a unit already on that layout keeps its existing path, and a unit
         matching neither must still fail closed rather than accept either set loosely.
+
+        The product (Lidar) layout is a separate compile-time set tested beside the
+        MT8167 builder, not in this shared image.
         """
         source = (TOOLS_DIR / "ota/libreecho_bootctl.c").read_text()
         updater = (TOOLS_DIR / "initramfs/libreecho-update").read_text()
         inspector = (TOOLS_DIR / "inspect_boot_control_root.sh").read_text()
 
-        # Both contract sets exist, and the legacy set is selected first.
+        # Both shared contract sets exist, and the legacy set is selected first.
         self.assertIn("partitions_amonet[]", source)
         self.assertIn("partitions_pinned[]", source)
         self.assertLess(
@@ -4508,9 +4516,8 @@ start_feature_service_if_enabled
         )
 
         # The pinned set pins the same nodes and sizes and has no wrappers.
-        pinned = source[
-            source.index("partitions_pinned[]") : source.index("#define CONTRACT_COUNT")
-        ]
+        pinned_start = source.index("partitions_pinned[]")
+        pinned = source[pinned_start : source.index("};", pinned_start)]
         for expected in ("mmcblk0p8", "mmcblk0p9", "mmcblk0p10", "mmcblk0p11", "mmcblk0p16"):
             self.assertIn(expected, pinned)
         self.assertIn('"boot_a", 32768', pinned)

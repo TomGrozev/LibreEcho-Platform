@@ -1,0 +1,29 @@
+# Roam away from a weak AP: scan every 30s, leave below -65 dBm, and retry
+# every 300s while no better BSS is in range.  Only the Lidar client roams;
+# the MT8163 boards keep the fixed client profile the generator writes.
+BGSCAN='simple:30:-65:300'
+
+# Profiles written before this parameter was added to the generator have no
+# roaming setting, so the Lidar client sticks to a weak AP.  Add it to every
+# network block once, atomically.  This hook is staged only into the Lidar
+# image, so its presence selects the repair.  A profile that already has any
+# bgscan line is left untouched.
+ensure_bgscan() {
+    [ -r "$CONF" ] || return 0
+    $BB grep -q '^[[:space:]]*bgscan[[:space:]]*=' "$CONF" && return 0
+    tmp="$CONF.bgscan.$$"
+    if $BB awk -v line="    bgscan=\"$BGSCAN\"" '
+        { print }
+        /^[[:space:]]*network[[:space:]]*=[[:space:]]*\{/ { print line }
+    ' "$CONF" > "$tmp" 2>/dev/null &&
+       [ -s "$tmp" ] &&
+       $BB chmod 0600 "$tmp" &&
+       $BB mv "$tmp" "$CONF"; then
+        log bgscan-added
+    else
+        $BB rm -f "$tmp"
+        log bgscan-add-failed
+    fi
+}
+
+ensure_bgscan

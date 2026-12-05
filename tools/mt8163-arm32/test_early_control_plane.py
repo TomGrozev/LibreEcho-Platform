@@ -474,7 +474,7 @@ class EarlyControlPlaneContracts(unittest.TestCase):
         self.assertEqual(sleeps, 5)
 
 
-class RecoveryWorkerRadioPathTests(unittest.TestCase):
+class _WorkerHarness(unittest.TestCase):
     """Execute the boot-path Wi-Fi worker instead of matching source strings.
 
     A fresh device has no /data and no packaged client profile.  The worker
@@ -522,12 +522,17 @@ class RecoveryWorkerRadioPathTests(unittest.TestCase):
     def run_worker(self, *, recovery: bool, packaged_profile: bool,
                    wlan0: bool = True, entry: str = "sequence",
                    wmt_fails: bool = False,
-                   vendor_assets_ok: bool = True) -> dict:
+                   vendor_assets_ok: bool = True,
+                   hooks: dict | None = None) -> dict:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for directory in ("bin", "sbin", "dev", "etc/wifi", "run", "tmp",
                               "sys/class/net"):
                 (root / directory).mkdir(parents=True, exist_ok=True)
+            if hooks:
+                (root / "hooks").mkdir()
+                for name, text in hooks.items():
+                    self._stub(root / "hooks" / name, text)
             (root / "proc-mounts").write_text(
                 "rootfs / rootfs rw 0 0\nproc /proc proc rw 0 0\n")
             if packaged_profile:
@@ -607,7 +612,8 @@ class RecoveryWorkerRadioPathTests(unittest.TestCase):
             for old, new in self.REPLACEMENTS:
                 self.assertIn(old, sequence, old)
                 sequence = sequence.replace(old, new)
-            functions = self._function("recovery_owns_radio()")
+            functions = self._function("le_hook()")
+            functions += self._function("recovery_owns_radio()")
             functions += sequence
             call = "start_wifi_network_sequence"
             if entry == "activation":
@@ -627,6 +633,7 @@ class RecoveryWorkerRadioPathTests(unittest.TestCase):
                 "PHYSICAL_RECOVERY_MARKER=\"$SB/run/recovery-mode\"\n"
                 "RECOVERY_WLAN0_MARKER=\"$SB/run/wlan0-ready\"\n"
                 "RECOVERY_WIFI_FAILED_MARKER=\"$SB/run/wifi-worker-failed\"\n"
+                "LE_HOOK_DIR=\"$SB/hooks\"\n"
                 "VENDOR_ASSETS_OK=" + ("1" if vendor_assets_ok else "0") + "\n"
                 "log() { printf 'log:%s\\n' \"$1\"; }\n"
                 + functions
@@ -651,6 +658,8 @@ class RecoveryWorkerRadioPathTests(unittest.TestCase):
                                   if profile_state.exists() else ""),
             }
 
+
+class RecoveryWorkerRadioPathTests(_WorkerHarness):
     def test_no_profile_recovery_boot_initializes_the_radio(self) -> None:
         run = self.run_worker(recovery=True, packaged_profile=False)
         self.assertEqual(run["rc"], "worker_rc=0",
@@ -702,6 +711,28 @@ class RecoveryWorkerRadioPathTests(unittest.TestCase):
         self.assertFalse(run["wmt_configured"])
         self.assertFalse(run["wlan0_marker"])
         self.assertFalse(run["client_started"])
+
+    def test_hook_state_survives_the_subshell_through_a_run_file(self) -> None:
+        # Each hook runs in a subshell, so a variable set by wireless-activate
+        # is gone by wireless-post-activate.  The contract is that state meant
+        # for a later hook goes through a file under /run; this is the path the
+        # Lidar Bluetooth rebind depends on.
+        hooks = {
+            "wireless-activate": (
+                "printf '%s' bt0 > \"$SB/run/lidar-bt-rebind\"\n"
+                "return 0\n"),
+            "wireless-post-activate": (
+                "dev=$($BB cat \"$SB/run/lidar-bt-rebind\" 2>/dev/null)\n"
+                "[ -n \"$dev\" ] || return 0\n"
+                "printf 'log:post-activate-rebind:%s\\n' \"$dev\"\n"
+                "return 0\n"),
+        }
+        run = self.run_worker(recovery=True, packaged_profile=True,
+                              hooks=hooks)
+        self.assertEqual(run["rc"], "worker_rc=0",
+                         run["stdout"] + run["stderr"])
+        self.assertIn("log:post-activate-rebind:bt0\n", run["stdout"])
+        self.assertFalse(run["wmt_configured"])
 
     def test_terminal_worker_failures_are_recorded_for_the_gate(self) -> None:
         # A failing WMT configure step is a terminal activation failure; the

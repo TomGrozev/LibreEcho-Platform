@@ -327,8 +327,15 @@ load_fetch_target()
     TARGET_SLUG=
     if [ ! -e "$file" ] && [ ! -L "$file" ]; then TARGET_SLUG=radar-puffin; return 0; fi
     [ -f "$file" ] && [ ! -L "$file" ] && [ "$($BB grep -c '^target_id=' "$file")" = 1 ] || die source_target
+    [ "$($BB grep -c '^release_slug=' "$file")" -le 1 ] || die source_target
     id=$($BB sed -n 's/^target_id=//p' "$file")
-    case "$id" in radar_puffin) TARGET_SLUG=radar-puffin;; biscuit) TARGET_SLUG=biscuit;; *) die source_target;; esac
+    # target_id is checked whether or not release_slug is present.
+    case "$id" in radar_puffin) default_slug=radar-puffin;; biscuit) default_slug=biscuit;; lidar) default_slug=lidar;; *) die source_target;; esac
+    TARGET_SLUG=$($BB sed -n 's/^release_slug=//p' "$file")
+    case "$TARGET_SLUG" in
+        '') TARGET_SLUG=$default_slug ;;
+        *[!a-z0-9-]*) die source_target ;;
+    esac
 }
 
 read_dev_release_pointer()

@@ -103,7 +103,7 @@ OTA_FORMAT=v3
 # Keep this bounded loader inline: no extra staged runtime file is required.
 load_image_target()
 {
-    local target_file=/etc/libreecho/target target_count
+    local target_file=/etc/libreecho/target target_count slug_count default_slug
     TARGET_ID=
     TARGET_SLUG=
     if [ ! -e "$target_file" ] && [ ! -L "$target_file" ]; then
@@ -115,11 +115,21 @@ load_image_target()
     [ -f "$target_file" ] && [ ! -L "$target_file" ] && [ -r "$target_file" ] || return 1
     target_count=$($BB grep -c '^target_id=' "$target_file")
     [ "$target_count" = 1 ] || return 1
+    slug_count=$($BB grep -c '^release_slug=' "$target_file")
+    [ "$slug_count" -le 1 ] || return 1
     TARGET_ID=$($BB sed -n 's/^target_id=//p' "$target_file")
+    TARGET_SLUG=$($BB sed -n 's/^release_slug=//p' "$target_file")
+    # target_id is checked whether or not release_slug is present: a present
+    # slug only overrides the historic slug of a known target.
     case "$TARGET_ID" in
-        radar_puffin) TARGET_SLUG=radar-puffin ;;
-        biscuit) TARGET_SLUG=biscuit ;;
-        *) TARGET_ID=; return 1 ;;
+        radar_puffin) default_slug=radar-puffin ;;
+        biscuit) default_slug=biscuit ;;
+        lidar) default_slug=lidar ;;
+        *) TARGET_ID=; TARGET_SLUG=; return 1 ;;
+    esac
+    case "$TARGET_SLUG" in
+        '') TARGET_SLUG=$default_slug ;;
+        *[!a-z0-9-]*) TARGET_ID=; TARGET_SLUG=; return 1 ;;
     esac
 }
 

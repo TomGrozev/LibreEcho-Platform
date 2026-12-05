@@ -75,6 +75,12 @@
 #define WIDE_PERIOD_SIZE 1024U
 #define WIDE_PERIOD_COUNT 3U
 #define AMP_SETTLE_US 30000U
+#ifdef LIBREECHO_TARGET_LIDAR
+/* How long a drained Lidar session keeps its settled output: covers the gap to
+ * the next reply (esphomed's wake-time silence starts the session) without
+ * holding amplifier power and PCM 0,0 through a quiet room. */
+#define LIDAR_OUTPUT_HOLD_US 30000000LL
+#endif
 /* Poll slice of the bounded end-of-session drain; see drain_output_pcm(). */
 #define OUTPUT_DRAIN_SLICE_US 5000U
 /*
@@ -752,15 +758,36 @@ static int set_single_control(struct mixer *mixer, const char *name, int value)
  */
 struct speaker_profile {
 	int biscuit_chain;      /* 0 = radar_puffin chain, 1 = biscuit chain */
+#ifdef LIBREECHO_TARGET_LIDAR
+	int lidar_chain;        /* AIC32x4: crossover lives in the DAC biquads */
+#endif
 	int codec_flat;         /* kernel "Speaker Codec Profile": 0 Radar, 1 Flat */
 	int hp_driver_gain;     /* codec "HP Driver Gain Volume" index */
+#ifdef LIBREECHO_TARGET_LIDAR
+	int lo_driver_gain;     /* codec "LO Driver Gain Volume" index */
+#endif
 	float pre_gain;         /* linear, biscuit chain only */
 	float bass_makeup_db;   /* biscuit chain only */
+#ifdef LIBREECHO_TARGET_LIDAR
+	int playback_card;
+	int playback_device;
+	unsigned int playback_rate;
+	unsigned int playback_channels;
+	int playback_format;    /* 0 S16_LE, 1 S24_3LE, 2 S32_LE */
+#endif
 };
 
 static struct speaker_profile speaker_profile = {
+#ifdef LIBREECHO_TARGET_LIDAR
+	.biscuit_chain = 0, .lidar_chain = 0, .codec_flat = 0,
+	.hp_driver_gain = 6, .lo_driver_gain = 6,
+	.pre_gain = 1.0f, .bass_makeup_db = 0.0f,
+	.playback_card = 0, .playback_device = 23,
+	.playback_rate = 48000U, .playback_channels = 2U, .playback_format = 0,
+#else
 	.biscuit_chain = 0, .codec_flat = 0, .hp_driver_gain = 6,
 	.pre_gain = 1.0f, .bass_makeup_db = 0.0f,
+#endif
 };
 
 /*
@@ -782,6 +809,12 @@ static struct speaker_profile speaker_profile = {
 
 static int chain_output_latency_us(const struct speaker_profile *profile)
 {
+#ifdef LIBREECHO_TARGET_LIDAR
+	/* The Lidar path has no software DSP, but its amplifier/BQ delay has not
+	 * been measured yet; -1 keeps Sendspin timing uncalibrated. */
+	if (profile->lidar_chain)
+		return -1;
+#endif
 	return profile->biscuit_chain ? BISCUIT_OUTPUT_LATENCY_US
 				      : RADAR_PUFFIN_OUTPUT_LATENCY_US;
 }
@@ -798,6 +831,28 @@ static int arm_output_controls(unsigned int card)
         fprintf(stderr, "audio-engine: mixer %u unavailable\n", card);
         return -1;
     }
+#ifdef LIBREECHO_TARGET_LIDAR
+    if (speaker_profile.lidar_chain) {
+        /* Selecting Speaker runs the machine driver's crossover, mono mix
+         * and amplifier enable.  Keep the DAC muted until the first period
+         * is queued, so enabling the amplifier cannot pop. */
+        if (set_enum_control(mixer, "Output Route", "Speaker") < 0)
+            result = -1;
+        if (set_single_control(mixer, "DAC Mono Mix Switch", 1) < 0)
+            result = -1;
+        if (set_stereo_control(mixer, "LO DAC Playback Switch", 0) < 0)
+            result = -1;
+        if (set_single_control(mixer, "LOL Output Mixer L_DAC Switch", 1) < 0)
+            result = -1;
+        if (set_single_control(mixer, "LOR Output Mixer R_DAC Switch", 1) < 0)
+            result = -1;
+        if (set_stereo_control(mixer, "LO Driver Gain Volume",
+                               speaker_profile.lo_driver_gain) < 0)
+            result = -1;
+        mixer_close(mixer);
+        return result;
+    }
+#endif
     if (set_enum_control(mixer, "MFP Gpio Mute", "On") < 0)
         result = -1;
     if (set_enum_control(mixer, "Ext_Speaker_Amp_Switch", "Off") < 0)
@@ -855,6 +910,10 @@ static int power_output_controls(unsigned int card)
     struct mixer *mixer;
     int result = 0;
 
+#ifdef LIBREECHO_TARGET_LIDAR
+    if (speaker_profile.lidar_chain)
+        return 0; /* Output Route at arm already enabled the amplifier */
+#endif
     mixer = mixer_open(card);
     if (!mixer) {
         fprintf(stderr, "audio-engine: mixer %u unavailable\n", card);
@@ -881,6 +940,17 @@ static int unmute_output_controls(unsigned int card)
         fprintf(stderr, "audio-engine: mixer %u unavailable\n", card);
         return -1;
     }
+#ifdef LIBREECHO_TARGET_LIDAR
+    if (speaker_profile.lidar_chain) {
+        /* AIC32x4 line-out switch, not the Radar MFP mute. */
+        if (set_stereo_control(mixer, "LO DAC Playback Switch", 1) < 0)
+            result = -1;
+        mixer_close(mixer);
+        if (result < 0)
+            fprintf(stderr, "audio-engine: output unmute control unavailable\n");
+        return result;
+    }
+#endif
     if (set_enum_control(mixer, "MFP Gpio Mute", "Off") < 0)
         result = -1;
     mixer_close(mixer);
@@ -899,6 +969,20 @@ static int disable_output_controls(unsigned int card)
         fprintf(stderr, "audio-engine: mixer %u unavailable\n", card);
         return -1;
     }
+#ifdef LIBREECHO_TARGET_LIDAR
+    if (speaker_profile.lidar_chain) {
+        /* Mute the DAC, then move the machine driver off Speaker, which
+         * powers the amplifier down before the mux changes. */
+        if (set_stereo_control(mixer, "LO DAC Playback Switch", 0) < 0)
+            result = -1;
+        if (set_enum_control(mixer, "Output Route", "Line Out") < 0)
+            result = -1;
+        mixer_close(mixer);
+        if (result < 0)
+            fprintf(stderr, "audio-engine: output disable controls unavailable\n");
+        return result;
+    }
+#endif
     /* Mute before removing amplifier power to avoid a shutdown pop. */
     if (set_enum_control(mixer, "MFP Gpio Mute", "On") < 0)
         result = -1;
@@ -2280,15 +2364,128 @@ static int parse_db(const char *text, float low, float high, float *out)
 	return 0;
 }
 
+#ifdef LIBREECHO_TARGET_LIDAR
+static int parse_uint(const char *text, unsigned long max, unsigned long *out)
+{
+	char *end;
+	unsigned long value;
+
+	errno = 0;
+	value = strtoul(text, &end, 10);
+	if (errno || end == text || *end || value > max)
+		return -1;
+	*out = value;
+	return 0;
+}
+
+/* Control names, route values and templates are data from the image build,
+ * not free text.  Bound them so a malformed profile cannot fill the fixed
+ * line buffer or smuggle a second record into one line. */
+static int profile_text(const char *text, size_t max)
+{
+	size_t length = 0;
+
+	for (; text[length]; ++length) {
+		unsigned char character = (unsigned char)text[length];
+
+		if (character < 0x20 || character > 0x7e || length >= max)
+			return 0;
+	}
+	return length != 0;
+}
+
+/* A capture control template substitutes one ADC name for exactly one %s;
+ * any other '%' would make the consumer's formatting ambiguous. */
+static int profile_template(const char *text)
+{
+	const char *placeholder = strstr(text, "%s");
+
+	if (!placeholder || strchr(text, '%') != placeholder ||
+	    strstr(placeholder + 2, "%"))
+		return 0;
+	return profile_text(text, 96);
+}
+
+static int profile_adcs(const char *text)
+{
+	char copy[97], *tokens[16], *token, *save = NULL;
+	size_t length = strlen(text);
+	int count = 0, first, second;
+
+	if (!length || length >= sizeof(copy))
+		return 0;
+	memcpy(copy, text, length + 1);
+	for (token = strtok_r(copy, ",", &save); token;
+	     token = strtok_r(NULL, ",", &save)) {
+		const char *digits = token + 3;
+
+		if (strncmp(token, "ADC", 3) || !*digits || count >= 16)
+			return 0;
+		for (; *digits; ++digits)
+			if (*digits < '0' || *digits > '9')
+				return 0;
+		tokens[count++] = token;
+	}
+	if (!count)
+		return 0;
+	for (first = 0; first < count; ++first)
+		for (second = first + 1; second < count; ++second)
+			if (!strcmp(tokens[first], tokens[second]))
+				return 0;
+	return 1;
+}
+#endif
+
 /* Returns 1 parsed, -1 missing, 0 present but rejected. */
 static int load_audio_profile(const char *path, struct speaker_profile *out)
 {
+#ifdef LIBREECHO_TARGET_LIDAR
+	enum {
+		K_SCHEMA, K_TARGET, K_CHAIN, K_CODEC, K_GAIN, K_PRE, K_BASS,
+		K_LO_GAIN, K_PLAY_CARD, K_PLAY_DEV, K_PLAY_RATE, K_PLAY_CH,
+		K_PLAY_FMT, K_CAP_CARD, K_CAP_DEV, K_CAP_RATE, K_CAP_CH,
+		K_CAP_FMT, K_CAP_ROLES, K_CAP_CHAIN, K_AEC_SOURCE, K_AEC_CARD,
+		K_AEC_DEV, K_AEC_RATE, K_AEC_CH, K_AEC_FMT, K_AEC_ROLES,
+		K_DEFAULT_VOLUME, K_CHIRP_AMPLITUDE,
+		K_OUTPUT_ROUTE_CONTROL, K_OUTPUT_ROUTE_VALUE,
+		K_OUTPUT_ROUTE_DISABLED_VALUE, K_PLAYBACK_SWITCH_CONTROL,
+		K_OUTPUT_MIXER_LEFT, K_OUTPUT_MIXER_RIGHT,
+		K_CAPTURE_ADCS, K_CAPTURE_LEFT_SWITCH_TEMPLATE,
+		K_CAPTURE_RIGHT_SWITCH_TEMPLATE, K_CAPTURE_VOLUME_TEMPLATE,
+		K_N
+	};
+	/* The original seven keys are required; the layout keys are optional
+	 * and default to the MT8163 PCM. Capture keys are validated here so a
+	 * renderer bug is caught once, even though playback ignores them.
+	 * The newer data-only keys are optional too: a profile built before
+	 * they existed keeps the engine's current Lidar behaviour. */
+	static const char *const keys[K_N] = {
+		"schema", "target_id", "speaker_chain", "codec_profile",
+		"hp_driver_gain", "pre_gain_db", "bass_makeup_db",
+		"lo_driver_gain",
+		"playback_card", "playback_device", "playback_rate",
+		"playback_channels", "playback_format",
+		"capture_card", "capture_device", "capture_rate",
+		"capture_channels", "capture_format", "capture_roles",
+		"capture_chain", "aec_source", "aec_card", "aec_device",
+		"aec_rate", "aec_channels", "aec_format", "aec_roles",
+		"default_volume", "chirp_amplitude",
+		"output_route_control", "output_route_value",
+		"output_route_disabled_value", "playback_switch_control",
+		"output_mixer_left", "output_mixer_right",
+		"capture_adcs", "capture_left_switch_template",
+		"capture_right_switch_template", "capture_volume_template",
+	};
+	enum { K_REQUIRED = K_LO_GAIN };
+	char text[2048], *line, *save = NULL;
+#else
 	enum { K_SCHEMA, K_TARGET, K_CHAIN, K_CODEC, K_GAIN, K_PRE, K_BASS, K_N };
 	static const char *const keys[K_N] = {
 		"schema", "target_id", "speaker_chain", "codec_profile",
 		"hp_driver_gain", "pre_gain_db", "bass_makeup_db",
 	};
 	char text[1024], *line, *save = NULL;
+#endif
 	int seen[K_N] = { 0 }, k, rc = read_small_file(path, text, sizeof(text));
 	struct speaker_profile p = speaker_profile;
 	float pre_db = 0.0f;
@@ -2318,12 +2515,28 @@ static int load_audio_profile(const char *path, struct speaker_profile *out)
 				return 0;
 			break;
 		case K_CHAIN:
+#ifdef LIBREECHO_TARGET_LIDAR
+			if (!strcmp(value, "biscuit")) {
+				p.biscuit_chain = 1;
+				p.lidar_chain = 0;
+			} else if (!strcmp(value, "radar_puffin")) {
+				p.biscuit_chain = 0;
+				p.lidar_chain = 0;
+			} else if (!strcmp(value, "lidar")) {
+				p.biscuit_chain = 0;
+				p.lidar_chain = 1;
+				p.codec_flat = 1;
+			} else {
+				return 0;
+			}
+#else
 			if (!strcmp(value, "biscuit"))
 				p.biscuit_chain = 1;
 			else if (!strcmp(value, "radar_puffin"))
 				p.biscuit_chain = 0;
 			else
 				return 0;
+#endif
 			break;
 		case K_CODEC:
 			if (!strcmp(value, "Flat"))
@@ -2348,9 +2561,124 @@ static int load_audio_profile(const char *path, struct speaker_profile *out)
 			if (parse_db(value, 0.0f, 6.0f, &p.bass_makeup_db))
 				return 0;
 			break;
+#ifdef LIBREECHO_TARGET_LIDAR
+		case K_LO_GAIN:
+			errno = 0;
+			gain = strtol(value, &end, 10);
+			if (errno || end == value || *end || gain < 0 || gain > 35)
+				return 0;
+			p.lo_driver_gain = (int)gain;
+			break;
+		case K_PLAY_CARD:
+		case K_PLAY_DEV:
+		case K_CAP_CARD:
+		case K_CAP_DEV:
+		case K_AEC_CARD:
+		case K_AEC_DEV: {
+			unsigned long number;
+
+			if (parse_uint(value, 31, &number))
+				return 0;
+			if (k == K_PLAY_CARD)
+				p.playback_card = (int)number;
+			else if (k == K_PLAY_DEV)
+				p.playback_device = (int)number;
+			break;
+		}
+		case K_PLAY_RATE:
+		case K_CAP_RATE:
+		case K_AEC_RATE: {
+			unsigned long number;
+
+			if (parse_uint(value, 192000, &number) ||
+			    (number != 8000 && number != 16000 && number != 44100 &&
+			     number != 48000 && number != 96000 && number != 192000))
+				return 0;
+			if (k == K_PLAY_RATE)
+				p.playback_rate = (unsigned int)number;
+			break;
+		}
+		case K_PLAY_CH:
+		case K_CAP_CH:
+		case K_AEC_CH: {
+			unsigned long number;
+
+			if (parse_uint(value, 8, &number) || number < 1)
+				return 0;
+			if (k == K_PLAY_CH)
+				p.playback_channels = (unsigned int)number;
+			break;
+		}
+		case K_PLAY_FMT:
+		case K_CAP_FMT:
+		case K_AEC_FMT: {
+			int format;
+
+			if (!strcmp(value, "s16_le"))
+				format = 0;
+			else if (!strcmp(value, "s24_3le"))
+				format = 1;
+			else if (!strcmp(value, "s32_le"))
+				format = 2;
+			else
+				return 0;
+			if (k == K_PLAY_FMT)
+				p.playback_format = format;
+			break;
+		}
+		case K_CAP_ROLES:
+		case K_CAP_CHAIN:
+		case K_AEC_SOURCE:
+		case K_AEC_ROLES:
+			/* Mic-side policy; micd consumes it, the engine only checks
+			 * that the renderer emitted a value. */
+			if (!*value)
+				return 0;
+			break;
+		case K_DEFAULT_VOLUME: {
+			unsigned long volume;
+
+			if (parse_uint(value, 100, &volume))
+				return 0;
+			break;
+		}
+		case K_CHIRP_AMPLITUDE: {
+			float amplitude;
+
+			/* A linear peak sample value, not dB; parse_db is the
+			 * bounded strtod shared with the gain keys. */
+			if (parse_db(value, 0.0f, 32768.0f, &amplitude))
+				return 0;
+			break;
+		}
+		case K_OUTPUT_ROUTE_CONTROL:
+		case K_OUTPUT_ROUTE_VALUE:
+		case K_OUTPUT_ROUTE_DISABLED_VALUE:
+		case K_PLAYBACK_SWITCH_CONTROL:
+		case K_OUTPUT_MIXER_LEFT:
+		case K_OUTPUT_MIXER_RIGHT:
+			/* Data-only policy for the UI: validated, not applied here. */
+			if (!profile_text(value, 96))
+				return 0;
+			break;
+		case K_CAPTURE_ADCS:
+			if (!profile_adcs(value))
+				return 0;
+			break;
+		case K_CAPTURE_LEFT_SWITCH_TEMPLATE:
+		case K_CAPTURE_RIGHT_SWITCH_TEMPLATE:
+		case K_CAPTURE_VOLUME_TEMPLATE:
+			if (!profile_template(value))
+				return 0;
+			break;
+#endif
 		}
 	}
+#ifdef LIBREECHO_TARGET_LIDAR
+	for (k = 0; k < K_REQUIRED; ++k)
+#else
 	for (k = 0; k < K_N; ++k)
+#endif
 		if (!seen[k])
 			return 0;
 	/* Digital gains belong to the biscuit chain; Radar's chain is fixed. */
@@ -2656,6 +2984,11 @@ static void render_period(struct source_bus *sources,
 				wide += (float)reply *
 					((float)reply_current_q15 / 32768.0f);
 
+#ifdef LIBREECHO_TARGET_LIDAR
+			if (speaker_profile.lidar_chain)
+				y = wide;
+			else
+#endif
 			if (biscuit_chain)
 				y = biscuit_dsp_process(biscuit_chain,
 					wide * speaker_profile.pre_gain);
@@ -2679,6 +3012,15 @@ static void render_period(struct source_bus *sources,
 			mixed += (int32_t)(((int64_t)reply * reply_current_q15) >> 15);
 		/* All producer buses meet here: mono EQ, then multiband
 		 * protection, then the +3 dB trim and final PCM safety limiter. */
+#ifdef LIBREECHO_TARGET_LIDAR
+		if (speaker_profile.lidar_chain) {
+			if (mixed > 32767)
+				mixed = 32767;
+			else if (mixed < -32767)
+				mixed = -32767;
+			rendered = (int16_t)mixed;
+		} else
+#endif
 		if (biscuit_chain) {
 			rendered = biscuit_render_s16(biscuit_chain, mixed);
 		} else {
@@ -2696,11 +3038,31 @@ static void render_period(struct source_bus *sources,
  * at "uncomfortable in the same room", and on-device microphone captures
  * showed limiter and speaker distortion from about logical 65 of the 0 dB
  * curve upward, so full-scale pre-DSP gain is no longer reachable.  Logical
- * zero remains mute in the callers. */
+ * zero remains mute in the callers.
+ *
+ * Lidar has no software DSP behind the master, so the MT8163 cap is pure
+ * loss there: its curve keeps the -60 dB floor and the same shape but tops
+ * out at -3 dB (raw 121), leaving headroom because nothing limits the PCM
+ * before the DAC.  With LO Driver Gain at 0 dB that sits 3 dB under the
+ * stock speaker maximum. */
+#ifdef LIBREECHO_TARGET_LIDAR
+#define LOGICAL_MASTER_FLOOR_RAW 7
+#define LOGICAL_MASTER_TOP_RAW 103
+#define LIDAR_MASTER_TOP_RAW 121
+#endif
 static int logical_master_raw(int percent)
 {
+#ifdef LIBREECHO_TARGET_LIDAR
+	int top = speaker_profile.lidar_chain ? LIDAR_MASTER_TOP_RAW
+					      : LOGICAL_MASTER_TOP_RAW;
+#endif
 	double x = (double)(percent - 1) / 99.0;
+#ifdef LIBREECHO_TARGET_LIDAR
+	return top - (int)floor((double)(top - LOGICAL_MASTER_FLOOR_RAW) *
+				pow(1.0 - x, 1.3) + 0.5);
+#else
 	return 103 - (int)floor(96.0 * pow(1.0 - x, 1.3) + 0.5);
+#endif
 }
 
 /* All sources share the hardware master.  Index the equaliser using the
@@ -2923,6 +3285,12 @@ static struct pcm *open_output_pcm(unsigned int card, unsigned int device,
 	struct pcm *pcm;
 
 	wide_output = 0;
+#ifdef LIBREECHO_TARGET_LIDAR
+	/* The Lidar profile names S16_LE explicitly; do not second-guess it
+	 * with the 24-bit path, whose DL1 byte placement differs. */
+	if (speaker_profile.lidar_chain && speaker_profile.playback_format == 0)
+		return pcm_open(card, device, OUTPUT_PCM_FLAGS, s16);
+#endif
 	if (wide_supported != 0) {
 		wide.format = PCM_FORMAT_S32_LE;
 		wide.period_size = WIDE_PERIOD_SIZE;
@@ -3056,6 +3424,41 @@ static int cue_lead_wanted(const struct source_bus *sources, const char *root)
 	       !source_period_ready(&sources[SOURCE_AIRPLAY]) &&
 	       !airplay_is_active(root);
 }
+#ifdef LIBREECHO_TARGET_LIDAR
+/*
+ * Leave the Lidar output stage powered but silent.
+ *
+ * The kernel machine driver pays a 500 ms amplifier settle inside the DAPM
+ * power-up that pcm_prepare() triggers (mt8516-amazon-lidar.c,
+ * LIDAR_AMP_SETTLE_MS).  The settle protects the amplifier's own power-on
+ * transient, so it cannot be shortened, but it only has to happen when the
+ * amplifier switches on.  Closing the PCM between sessions powers the DAC and
+ * the amplifier down, and the next reply then opens them cold: every voice
+ * turn paid the settle before its first sample.  Re-preparing the PCM and
+ * muting the DAC keeps the amplifier settled, so a later session's
+ * pcm_prepare() is a plain DMA reset.
+ *
+ * Only the DAC is muted here.  "Output Route" stays on Speaker on purpose:
+ * routing to Line Out is what powers the amplifier down.
+ */
+static int lidar_hold_output_pcm(unsigned int card, struct pcm *pcm)
+{
+	struct mixer *mixer;
+
+	if (!pcm || !pcm_is_ready(pcm))
+		return -1;
+	mixer = mixer_open(card);
+	if (!mixer)
+		return -1;
+	if (set_stereo_control(mixer, "LO DAC Playback Switch", 0) < 0) {
+		mixer_close(mixer);
+		return -1;
+	}
+	mixer_close(mixer);
+	/* Clears a drained stream's XRUN so the next write starts cleanly. */
+	return pcm_prepare(pcm) < 0 ? -1 : 0;
+}
+#endif
 
 static int run_engine(const char *root, unsigned int card, unsigned int device)
 {
@@ -3079,6 +3482,11 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 	struct playback_status status;
 	struct le_aec_reference_sender reference;
 	int16_t *output = NULL;
+#ifdef LIBREECHO_TARGET_LIDAR
+	/* Held across sessions on the Lidar chain; see lidar_hold_output_pcm(). */
+	struct pcm *pcm = NULL;
+	long long hold_until_us = 0;
+#endif
 	int result = -1;
 	int announcement_led_active = 0;
 	int32_t master_gain = 0;
@@ -3151,6 +3559,32 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 	if (!output)
 		goto out;
 	select_speaker_profile();
+#ifdef LIBREECHO_TARGET_LIDAR
+	card = (unsigned int)speaker_profile.playback_card;
+	device = (unsigned int)speaker_profile.playback_device;
+	config.rate = speaker_profile.playback_rate;
+	if (speaker_profile.playback_channels != OUTPUT_CHANNELS)
+		fprintf(stderr, "audio-engine: profile channels %u unsupported; "
+			"using stereo\n", speaker_profile.playback_channels);
+	fprintf(stderr, "audio-engine: speaker chain %s codec %s hp-gain %d "
+		"lo-gain %d pre %.2f bass %+.1f dB\n",
+		speaker_profile.lidar_chain ? "lidar"
+			: biscuit_chain ? "biscuit" : "radar-puffin",
+		speaker_profile.codec_flat ? "Flat" : "Radar",
+		speaker_profile.hp_driver_gain, speaker_profile.lo_driver_gain,
+		(double)speaker_profile.pre_gain,
+		(double)speaker_profile.bass_makeup_db);
+	if (speaker_profile.lidar_chain)
+		fprintf(stderr,
+			"audio-engine: ready (root=%s, input=S16_LE/%u/stereo, "
+			"output=S16_LE/%u/duplicated-stereo, PCM %u,%u)\n",
+			root, config.rate, config.rate, card, device);
+	else
+		fprintf(stderr,
+			"audio-engine: ready (root=%s, input=S16_LE/48000/stereo, "
+			"output=S16_LE/48000/duplicated-stereo, PCM %u,%u)\n",
+			root, card, device);
+#else
 	fprintf(stderr, "audio-engine: speaker chain %s codec %s hp-gain %d "
 		"pre %.2f bass %+.1f dB\n",
 		biscuit_chain ? "biscuit" : "radar-puffin",
@@ -3162,6 +3596,7 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 		"audio-engine: ready (root=%s, input=S16_LE/48000/stereo, "
 		"output=S16_LE/48000/duplicated-stereo, PCM %u,%u)\n",
 		root, card, device);
+#endif
 	if (snprintf(avl_disable_path, sizeof(avl_disable_path), "%s/avl.disabled",
 		     root) >= (int)sizeof(avl_disable_path))
 		avl_disable_path[0] = '\0';
@@ -3170,11 +3605,26 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 		avl_disable_path[0] ? avl_disable_path : "unavailable");
 
 	while (!stopping) {
+#ifdef LIBREECHO_TARGET_LIDAR
+		unsigned int first_activity;
+#else
 		struct pcm *pcm = NULL;
 		unsigned int first_activity;
+#endif
 		uint64_t start_began_ns = 0;
 		int ready;
 		int poll_timeout = 20; /* service resets even when all buses are idle */
+
+#ifdef LIBREECHO_TARGET_LIDAR
+		/* End a Lidar hold: the window is over, so let the amplifier down
+		 * through the normal route/close teardown. */
+		if (pcm && hold_until_us != 0 && sendspin_now_us() >= hold_until_us) {
+			hold_until_us = 0;
+			(void)disable_output_controls(card);
+			pcm_close(pcm);
+			pcm = NULL;
+		}
+#endif
 
 		/* Idle snapshot, taken before the wait: its FIFO counter and queue
 		 * are a consistent pair, and the poll bounds its age to one tick. */
@@ -3232,6 +3682,34 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 		start_began_ns = le_ad_now_ns();
 		g_output_start_due_ns = start_began_ns + g_output_start_est_ns;
 		airplay_delay_publish(NULL, sources);
+#ifdef LIBREECHO_TARGET_LIDAR
+		if (!pcm) {
+			if (arm_output_controls(card) < 0) {
+				fprintf(stderr, "audio-engine: output arm failed\n");
+				g_output_start_due_ns = 0;
+				clear_source_activity(sources, &announcement_led_active,
+						      &visualizer, &status);
+				continue;
+			}
+			SENDSPIN_TRACE("s-armed");
+			airplay_delay_publish(NULL, sources);
+			pcm = open_output_pcm(card, device, &config);
+			if (!pcm || !pcm_is_ready(pcm)) {
+				fprintf(stderr, "audio-engine: PCM %u,%u unavailable: %s\n",
+					card, device,
+					pcm ? pcm_get_error(pcm) : "open failed");
+				g_output_start_due_ns = 0;
+				if (pcm)
+					pcm_close(pcm);
+				pcm = NULL;
+				(void)disable_output_controls(card);
+				clear_source_activity(sources, &announcement_led_active,
+						      &visualizer, &status);
+				usleep(250000);
+				continue;
+			}
+		}
+#else
 		if (arm_output_controls(card) < 0) {
 			fprintf(stderr, "audio-engine: output arm failed\n");
 			g_output_start_due_ns = 0;
@@ -3255,6 +3733,7 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 			usleep(250000);
 			continue;
 		}
+#endif
 		/* A fresh PCM has an empty ring: a boundary seen before the open
 		 * has nothing to drop, and one seen after it is a new event. */
 		g_airplay_drop_pending = 0;
@@ -3270,7 +3749,11 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 			sendspin_close_timing(&g_sendspin);
 			memset(&timing_config, 0, sizeof(timing_config));
 			timing_config.pcm = pcm;
+#ifdef LIBREECHO_TARGET_LIDAR
+			timing_config.rate = config.rate;
+#else
 			timing_config.rate = DEFAULT_RATE;
+#endif
 			timing_config.buffer_frames = 0;
 			timing_config.clock = LE_AUDIO_TIMING_CLOCK_MONOTONIC;
 			timing_config.output_latency_us =
@@ -3284,6 +3767,9 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 		/* The codec stays at its safe fixed reference; software owns gain. */
 		int playback_start_failed = 0;
 		int lead_used = 0;
+#ifdef LIBREECHO_TARGET_LIDAR
+		int session_failed = 0;
+#endif
 		SENDSPIN_TRACE("s-opened");
 		airplay_delay_publish(NULL, sources);
 
@@ -3345,6 +3831,9 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 			sendspin_close_timing(&g_sendspin);
 			(void)disable_output_controls(card);
 			pcm_close(pcm);
+#ifdef LIBREECHO_TARGET_LIDAR
+			pcm = NULL;
+#endif
 			clear_source_activity(sources, &announcement_led_active,
 					      &visualizer, &status);
 			continue;
@@ -3414,6 +3903,9 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 				fprintf(stderr,
 					"audio-engine: PCM write failed: %s\n",
 					pcm_get_error(pcm));
+#ifdef LIBREECHO_TARGET_LIDAR
+				session_failed = 1;
+#endif
 				break;
 			}
 			if (g_sendspin.have_generation) {
@@ -3473,11 +3965,35 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 		clear_source_activity(sources, &announcement_led_active,
 				      &visualizer, &status);
 		sendspin_close_timing(&g_sendspin);
+#ifdef LIBREECHO_TARGET_LIDAR
+		/* Lidar keeps a prepared, muted output for a bounded window so the
+		 * next reply does not pay the kernel's amplifier settle.  An XRUN
+		 * teardown is not held: the failed PCM is closed and the next session
+		 * reopens it.  MT8163 is unchanged. */
+		if (speaker_profile.lidar_chain && !session_failed && !stopping &&
+		    lidar_hold_output_pcm(card, pcm) == 0) {
+			hold_until_us = sendspin_now_us() + LIDAR_OUTPUT_HOLD_US;
+			SENDSPIN_TRACE("s-held");
+		} else {
+			hold_until_us = 0;
+			(void)disable_output_controls(card);
+			pcm_close(pcm);
+			pcm = NULL;
+		}
+#else
 		(void)disable_output_controls(card);
 		pcm_close(pcm);
+#endif
 	}
 	result = stopping ? 0 : -1;
 out:
+#ifdef LIBREECHO_TARGET_LIDAR
+	if (pcm) {
+		(void)disable_output_controls(card);
+		pcm_close(pcm);
+		pcm = NULL;
+	}
+#endif
 	stop_music_visualizer(&visualizer);
 	if (announcement_led_active)
 		set_announcement_led(0);

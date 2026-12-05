@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -68,12 +69,16 @@ class VendorImporterCompatTests(unittest.TestCase):
         *,
         spec_dir: Path = SHIPPED_SPEC_DIR,
         force: bool = False,
+        firmware_seed: dict[str, bytes] | None = None,
+        importer: Path = IMPORTER,
     ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
         data = root / "data"
         config = data / "libreecho/config"
         firmware = root / "runtime-firmware"
         config.mkdir(parents=True, exist_ok=True)
         firmware.mkdir(parents=True, exist_ok=True)
+        for name, payload in (firmware_seed or {}).items():
+            (firmware / name).write_bytes(payload)
         force_marker = config / "vendor-import-force-next-boot"
         if force:
             force_marker.write_text("force-unverified-owner-local-import-v1\n")
@@ -89,7 +94,7 @@ class VendorImporterCompatTests(unittest.TestCase):
             "LIBREECHO_VENDOR_STATUS_PATH": str(root / "run/libreecho/vendor-import.status"),
         }
         result = subprocess.run(
-            ["/bin/sh", str(IMPORTER)],
+            ["/bin/sh", str(importer)],
             env=environment,
             text=True,
             stdout=subprocess.PIPE,
@@ -289,6 +294,61 @@ class VendorImporterCompatTests(unittest.TestCase):
             f'CONNECTIVITY_IMPORTER_SHA256 = "{expected}"',
             (TOOLS_DIR / "build_recovery_image.py").read_text(),
         )
+
+
+class ProductImportProfileTests(unittest.TestCase):
+    """The import profile lives only in the product importer."""
+
+    PRODUCT_IMPORTER = TOOLS_DIR / "initramfs/product/libreecho-vendor-import"
+
+    def _function(self, name: str) -> str:
+        text = self.PRODUCT_IMPORTER.read_text(encoding="utf-8")
+        start = text.index(f"{name}()\n")
+        return text[start:text.index("\n}\n", start) + 3]
+
+    def _load_profile(self, profile: bytes) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "import-profile").write_bytes(profile)
+            script = root / "load.sh"
+            script.write_text(
+                "set -eu\n"
+                f"IMPORT_PROFILE={shlex.quote(str(root / 'import-profile'))}\n"
+                "SPEC_DIR=/nonexistent\nSPEC_OVERRIDE=\nBUNDLE_ID=shared\nSPEC=\n"
+                "ACTIVE_SPEC=\nPRODUCT_STATUS_STATE=ready\nPRODUCT_VERIFICATION=none\n"
+                "fail() { echo \"FAIL:$1\"; exit 9; }\n"
+                + self._function("load_import_profile") + "\n"
+                "load_import_profile\n"
+                "printf 'mode=%s bundle=%s state=%s verification=%s\\n' "
+                "\"$PRODUCT_MODE\" \"$BUNDLE_ID\" \"$PRODUCT_STATUS_STATE\" \"$PRODUCT_VERIFICATION\"\n")
+            return subprocess.run(["/bin/sh", str(script)], capture_output=True,
+                                  text=True, timeout=30)
+
+    def test_final_profile_line_without_newline_is_read(self) -> None:
+        result = self._load_profile(
+            b"mode=product-per-unit-v1\nbundle_id=lidar-test-v1\n"
+            b"status_state=ready\nverification=product-pinned")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.strip(),
+                         "mode=1 bundle=lidar-test-v1 state=ready verification=product-pinned")
+
+    def test_profile_with_trailing_newline_is_unchanged(self) -> None:
+        result = self._load_profile(
+            b"mode=product-per-unit-v1\nbundle_id=lidar-test-v1\n"
+            b"status_state=ready\nverification=product-pinned\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.strip(),
+                         "mode=1 bundle=lidar-test-v1 state=ready verification=product-pinned")
+
+    def test_unsupported_final_line_mode_is_refused(self) -> None:
+        result = self._load_profile(b"mode=legacy\nbundle_id=lidar-test-v1")
+        self.assertEqual(result.returncode, 9)
+        self.assertIn("FAIL:VENDOR_IMPORT_PROFILE_MODE_INVALID", result.stdout)
+
+    def test_shared_importer_has_no_import_profile(self) -> None:
+        shared = (TOOLS_DIR / "initramfs/libreecho-vendor-import").read_text(encoding="utf-8")
+        self.assertNotIn("IMPORT_PROFILE", shared)
+        self.assertNotIn("PRODUCT_MODE", shared)
 
 
 if __name__ == "__main__":

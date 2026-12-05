@@ -8,9 +8,13 @@ import hashlib
 import json
 import lzma
 import re
+import shlex
+import shutil
 import stat
 import struct
+import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
@@ -58,7 +62,7 @@ WIRELESS_TOOLS_VERSION = "30~pre9"
 WIRELESS_TOOLS_SOURCE_SHA256 = "abd9c5c98abf1fdd11892ac2f8a56737544fe101e1be27c6241a564948f34c63"
 WIRELESS_TOOLS_SOURCE_URL = "https://archive.ubuntu.com/ubuntu/pool/main/w/wireless-tools/wireless-tools_30~pre9.orig.tar.gz"
 
-INIT_SHA256 = "84b570561a611cc3e5acf976609cc0558b839294be155945ba1fd35f4897aeb4"
+INIT_SHA256 = "d1bf0e1ec84ad5d5302899f0dccbbb20a8d8dc55af88f9a9e406b0117e972217"
 BOOT_ENVELOPE_SHA256 = "e83e11b9ef8338cf3262144870790d2b005df16baf4d119849658943e64bbf7a"
 OVERLAY_FILES = {
     "default.prop": 0o644,
@@ -87,6 +91,7 @@ OVERLAY_FILES = {
     "libreecho-config-migrate": 0o755,
     "libreecho-generation-transaction": 0o755,
     "ota-source.conf": 0o644,
+    "libreecho-wifi": 0o755,
     "regulatory.db": 0o644,
     "regulatory.db.p7s": 0o644,
 }
@@ -119,6 +124,7 @@ OVERLAY_TARGETS = {
     "libreecho-config-migrate": "usr/local/sbin/libreecho-config-migrate",
     "libreecho-generation-transaction": "usr/local/sbin/libreecho-generation-transaction",
     "ota-source.conf": "etc/libreecho/ota-source.conf",
+    "libreecho-wifi": "sbin/libreecho-wifi",
     "regulatory.db": "lib/firmware/regulatory.db",
     "regulatory.db.p7s": "lib/firmware/regulatory.db.p7s",
 }
@@ -1294,6 +1300,117 @@ def validate_target_identity(entries: dict[str, Entry], manifest: dict[str, obje
         fail("image audio profile manifest mismatch")
 
 
+TARGET_IDENTITY_PARSERS = (
+    ("libreecho-init", "init", "load_image_target"),
+    ("libreecho-update", "usr/local/sbin/libreecho-update", "load_image_target"),
+    ("libreecho-target-manifest", "usr/local/sbin/libreecho-target-manifest",
+     "load_image_target"),
+    ("libreecho-update-fetch", "usr/local/sbin/libreecho-update-fetch",
+     "load_fetch_target"),
+)
+
+
+def shell_function(text: str, name: str) -> str:
+    match = re.search(rf"(?ms)^{re.escape(name)}\(\)\n\{{.*?^\}}", text)
+    if match is None:
+        fail(f"image target parser function is missing: {name}")
+    return match.group(0)
+
+
+def validate_target_identity_parsers(entries: dict[str, Entry]) -> None:
+    """Every in-image target parser must map the image's own target id.
+
+    v0.2.30 booted with an intact /etc/libreecho/target but no case for it in
+    libreecho-init's loader, so the slot ran without its product radio. Run
+    each shipped parser against the built image's target file and require the
+    same target id and release slug.
+    """
+    errors: list[str] = []
+    target_entry = entries.get("etc/libreecho/target")
+    busybox_entry = entries.get("bin/busybox")
+    qemu = shutil.which("qemu-arm-static")
+    host_busybox = shutil.which("busybox") or (
+        "/bin/busybox" if Path("/bin/busybox").is_file() else None)
+    target_id = release_slug = ""
+    if target_entry is None:
+        errors.append("image target file is missing")
+    else:
+        fields: dict[str, str] = {}
+        for line in target_entry.data.decode("utf-8", "replace").splitlines():
+            key, separator, value = line.partition("=")
+            if separator:
+                fields[key] = value
+        target_id = fields.get("target_id", "")
+        release_slug = fields.get("release_slug", "")
+        if not target_id or not release_slug:
+            errors.append("image target file lacks target_id or release_slug")
+    if qemu is None and host_busybox is None:
+        errors.append("no busybox sh available to exercise the image target parsers")
+    if qemu is not None and busybox_entry is None:
+        errors.append("image busybox is missing")
+    if errors and (target_entry is None or (qemu is None and host_busybox is None)):
+        fail("\n".join(errors))
+    assert target_entry is not None
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        target_file = root / "target"
+        target_file.write_bytes(target_entry.data)
+        if qemu is not None and busybox_entry is not None:
+            image_busybox = root / "busybox"
+            image_busybox.write_bytes(busybox_entry.data)
+            image_busybox.chmod(0o755)
+            loader_entry = entries.get("lib/ld-musl-armhf.so.1")
+            if loader_entry is None:
+                fail("image musl loader is missing")
+            (root / "lib").mkdir()
+            (root / "lib/ld-musl-armhf.so.1").write_bytes(loader_entry.data)
+            command = [qemu, "-L", str(root), str(image_busybox)]
+            bb = (shlex.quote(qemu) + " -L " + shlex.quote(str(root)) + " "
+                  + shlex.quote(str(image_busybox)))
+        else:
+            assert host_busybox is not None
+            command = [host_busybox]
+            bb = shlex.quote(host_busybox)
+        script = root / "parser.sh"
+        for label, member, function_name in TARGET_IDENTITY_PARSERS:
+            entry = entries.get(member)
+            if entry is None:
+                errors.append(f"image target parser is missing: {label}")
+                continue
+            invoke = ("TARGET_ID=; TARGET_SLUG=\n"
+                      f"{function_name} || exit 3\n"
+                      + ("printf '%s\\n' \"$TARGET_SLUG\"\n" if function_name == "load_fetch_target"
+                         else "printf '%s %s\\n' \"$TARGET_ID\" \"$TARGET_SLUG\"\n"))
+            try:
+                body = shell_function(entry.data.decode("utf-8", "replace"), function_name)
+            except SystemExit as exc:
+                errors.append(str(exc))
+                continue
+            # Point the bounded loader at the built image's own target file.
+            body = body.replace("/etc/libreecho/target", shlex.quote(str(target_file)))
+            script.write_text(
+                "BB=" + shlex.quote(bb) + "\n"
+                "TARGET_FILE=" + shlex.quote(str(target_file)) + "\n"
+                "die() { printf '%s\\n' \"$*\" >&2; exit 1; }\n"
+                "log() { :; }\n"
+                + body + "\n" + invoke + "\n"
+            )
+            try:
+                result = subprocess.run([*command, "sh", str(script)],
+                                        capture_output=True, text=True, timeout=30)
+            except subprocess.TimeoutExpired:
+                errors.append(f"image target parser timed out: {label}")
+                continue
+            expected = (release_slug if function_name == "load_fetch_target"
+                        else f"{target_id} {release_slug}")
+            if result.returncode != 0 or result.stdout.strip() != expected:
+                errors.append(f"image target parser does not map the image target: {label} "
+                              f"(rc={result.returncode}, out={result.stdout.strip()!r}, "
+                              f"err={result.stderr.strip()!r})")
+    if errors:
+        fail("\n".join(errors))
+
+
 def validate_initramfs(ramdisk: bytes, manifest: dict[str, object],
                        schema_version: int,
                        expected_image_profile: str,
@@ -1346,6 +1463,7 @@ def validate_initramfs(ramdisk: bytes, manifest: dict[str, object],
     validate_no_connectivity_autostart(entries)
     if expected_target is not None:
         validate_target_identity(entries, manifest, expected_target, target_descriptor_sha256)
+        validate_target_identity_parsers(entries)
     target = expected_target or "radar_puffin"
     if manifest.get("image_profile") != expected_image_profile:
         fail("image profile manifest mismatch")

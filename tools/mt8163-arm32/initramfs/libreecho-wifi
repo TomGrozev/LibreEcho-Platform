@@ -11,6 +11,19 @@ DHCP_LOG=/tmp/udhcpc.${IFACE}.log
 
 log() { printf 'libreecho-wifi: %s\n' "$*" >> /tmp/wifi.log; }
 
+# Product-specific profile handling enters this shared client only as a named
+# hook file in the image's hook directory.  The hook is sourced in this shell
+# so it shares BB, CONF and log(), and its status becomes le_hook's status.
+# Status 1 means "this image has no such hook"; the shared default is then a
+# no-op repair.  Hooks reserve 1 for that purpose.
+LE_HOOK_DIR=${LE_HOOK_DIR:-/usr/local/lib/libreecho/hooks}
+le_hook()
+{
+    le_hook_file=$LE_HOOK_DIR/$1
+    [ -f "$le_hook_file" ] || return 1
+    . "$le_hook_file"
+}
+
 status() {
     [ -e "/sys/class/net/$IFACE" ] || { echo absent; return 1; }
     printf 'interface=%s\n' "$IFACE"
@@ -28,6 +41,7 @@ stop() {
 
 start() {
     [ -r "$CONF" ] || { log "config-missing:$CONF"; return 2; }
+    le_hook wifi-profile-repair
     [ -x "$WPA" ] || { log supplicant-missing; return 3; }
     [ -e "/sys/class/net/$IFACE" ] || { log "interface-missing:$IFACE"; return 4; }
     stop
