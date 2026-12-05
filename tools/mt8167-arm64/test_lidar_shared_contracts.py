@@ -504,6 +504,28 @@ class ProductVendorImportTests(unittest.TestCase):
                              patch)
             self.assertFalse((runtime / 'WIFI_RAM_CODE').exists())
 
+    def test_a_failed_import_leaves_a_record_that_success_clears(self):
+        # The rollback reboot wipes the tmpfs status, so only this userdata
+        # record explains why the radio was never brought up.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            layout, spec_dir, payloads = product_fixture(root)
+            record = root / 'data/libreecho/update/vendor-import-failure'
+            record.parent.mkdir(parents=True)
+            failed, _, _ = run_product_importer(root, root, spec_dir)
+            self.assertNotEqual(failed.returncode, 0)
+            fields = dict(line.split('=', 1)
+                          for line in record.read_text().splitlines())
+            self.assertEqual(fields['exit_code'], str(failed.returncode))
+            self.assertEqual(fields['state'], 'failed')
+            self.assertNotEqual(fields['error'], 'none')
+            self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
+            for name, payload in payloads.items():
+                (layout / name).write_bytes(payload)
+            passed, _, _ = run_product_importer(root, root, spec_dir)
+            self.assertEqual(passed.returncode, 0, passed.stderr)
+            self.assertFalse(record.exists())
+
     def test_per_unit_calibration_is_replaced_on_every_boot(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

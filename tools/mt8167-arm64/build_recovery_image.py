@@ -124,7 +124,7 @@ IMPORT_PROFILE_PATH = 'etc/libreecho/vendor-assets/import-profile'
 PRODUCT_IMPORTER = SIBLING / 'initramfs' / 'product' / 'libreecho-vendor-import'
 PRODUCT_IMPORTER_PATH = 'usr/local/sbin/libreecho-vendor-import'
 PRODUCT_IMPORTER_SHA256 = (
-    '50f3314386c0fb982ee16c43ac927c381fe92fed1433161583cfb32a954d401c'
+    'a5eeb1b3676c585154ddbc382dac4a53bda290c3d715619f2f4e81c0220e35ec'
 )
 # Product hooks the shared control plane sources by name (see HOOKS.md beside
 # the shared initramfs).  An image that ships one of these names behaves

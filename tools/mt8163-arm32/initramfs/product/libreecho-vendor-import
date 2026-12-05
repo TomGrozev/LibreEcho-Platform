@@ -33,6 +33,10 @@ SOURCE_ROOT=${LIBREECHO_VENDOR_SOURCE_ROOT:-}
 STAGE_PARENT=${LIBREECHO_VENDOR_STAGE_PARENT:-/tmp/libreecho-vendor-import}
 STATUS_PATH=${LIBREECHO_VENDOR_STATUS_PATH:-/run/libreecho/vendor-import.status}
 FORCE_MARKER=${LIBREECHO_VENDOR_FORCE_MARKER:-$DATA_ROOT/libreecho/config/vendor-import-force-next-boot}
+# The status file and the init redirect of stderr both live on tmpfs, and a
+# failed import makes the OTA health check roll back and reboot, which wipes
+# them. This record on userdata is what survives to explain the rollback.
+FAILURE_RECORD=${LIBREECHO_VENDOR_FAILURE_RECORD:-$DATA_ROOT/libreecho/update/vendor-import-failure}
 MOUNT_ROOT=/tmp/libreecho-stock-system-a
 SOURCE_LAYOUTS='etc/firmware vendor/firmware system/vendor/firmware system/etc/firmware'
 STAGE=
@@ -179,8 +183,35 @@ fail()
     exit 2
 }
 
+# Never fails the caller: recording evidence must not change the import result.
+persist_outcome()
+{
+    outcome_rc=$1
+    record_parent=${FAILURE_RECORD%/*}
+    [ -d "$record_parent" ] && [ ! -L "$record_parent" ] || return 0
+    if [ "$outcome_rc" -eq 0 ]; then
+        rm -f "$FAILURE_RECORD" 2>/dev/null || true
+        return 0
+    fi
+    {
+        printf 'exit_code=%s\n' "$outcome_rc"
+        printf 'state=%s\n' "$STATUS_STATE"
+        printf 'error=%s\n' "$STATUS_ERROR"
+        printf 'verification=%s\n' "$VERIFICATION"
+        printf 'source_layout=%s\n' "$SELECTED_LAYOUT"
+        printf 'spec=%s\n' "${ACTIVE_SPEC##*/}"
+        printf 'force_requested=%s\n' "$FORCE_REQUESTED"
+    } > "$FAILURE_RECORD.tmp" 2>/dev/null &&
+        chmod 0600 "$FAILURE_RECORD.tmp" 2>/dev/null &&
+        mv "$FAILURE_RECORD.tmp" "$FAILURE_RECORD" 2>/dev/null ||
+        rm -f "$FAILURE_RECORD.tmp" 2>/dev/null || true
+    sync 2>/dev/null || true
+}
+
 cleanup()
 {
+    cleanup_rc=$?
+    persist_outcome "$cleanup_rc"
     if [ "$MOUNTED" -eq 1 ]; then
         umount "$MOUNT_ROOT" 2>/dev/null || true
     fi
