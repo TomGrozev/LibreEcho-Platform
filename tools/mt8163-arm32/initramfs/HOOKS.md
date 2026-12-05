@@ -27,10 +27,16 @@ directory.  Images that stage none keep the shared defaults.
 
 | Hook | Called from | Product behaviour |
 | --- | --- | --- |
-| `wireless-activate` | `start_wifi_network_sequence` | Activate the product wireless stack instead of the shared WMT sequence; a non-1 status replaces it. |
+| `wireless-activate` | `start_wifi_network_sequence`, before the client-profile gate | Activate the product wireless stack instead of the shared WMT sequence; a non-1 status replaces it. A product activation lets a boot with no client profile continue (first-boot setup needs wlan0 for its access point and scan); the client supplicant still starts only when a profile exists. |
 | `wireless-post-activate` | `start_wifi_network_sequence`, after wlan0 exists | Resume a wireless function the activation hook released. |
 | `wifi-profile-repair` | `libreecho-wifi start` | Add a roaming parameter to a client profile written before that parameter existed. |
 | `vendor-import-ready` | `libreecho-init` vendor gate | Skip the MT8163 wmt-helper requirement for an importer that stages its own firmware layout. |
+| `radio-health` | `ota-health` probe loop | A non-zero, non-1 status means the radio is unusable, so the slot is not confirmed. |
+| `radio-devnodes` | boot, beside the audio and input node workers | Materialize product radio character devices the reduced ramdisk does not expose. Runs in the background. |
+| `radio-service` | `start_ui_services`, after the shared discovery runtime | Start the staged product radio service. |
+
+`radio-health` is wrapped by `radio_health_failed()` so an absent hook leaves
+the shared gate skipped.
 
 Adding a hook name also means adding it to the image builder's hook-name
 tuple; the builder refuses a hook directory whose names differ, and stages
