@@ -130,6 +130,15 @@ def wifi_staging() -> dict[str, bytes]:
     }
 
 
+# The Lidar image ships the product importer at the shared importer's path;
+# the shared importer has no import-profile support.
+PRODUCT_IMPORTER = SIBLING_OVERLAY / 'product' / 'libreecho-vendor-import'
+
+
+def product_importer_bytes() -> bytes:
+    return PRODUCT_IMPORTER.read_bytes()
+
+
 def make_elf32_arm() -> bytes:
     ident = bytearray(16)
     ident[:4] = b'\x7fELF'
@@ -182,7 +191,10 @@ def staged_overlay(directory: Path) -> tuple[list[tuple[str, int, bytes]],
 
     errored = False
     for key, staged in verifier.shared.OVERLAY_TARGETS.items():
-        data = (SIBLING_OVERLAY / key).read_bytes()
+        if key == 'libreecho-vendor-import':
+            data = product_importer_bytes()
+        else:
+            data = (SIBLING_OVERLAY / key).read_bytes()
         if key == 'ota-source.conf':
             text = data.decode()
             text = text.replace('libreecho-radar-puffin-dev.ota.tar',
@@ -423,6 +435,11 @@ def build_manifest(record: dict[str, object], ramdisk: bytes,
                     wifi['etc/libreecho/vendor-assets/import-profile']),
                 'size': len(
                     wifi['etc/libreecho/vendor-assets/import-profile'])},
+            'importer': {
+                'path': '/' + builder.PRODUCT_IMPORTER_PATH,
+                'sha256': builder.sha256(product_importer_bytes()),
+                'size': len(product_importer_bytes()),
+                'mode': '0755'},
             'files': {relative: {'sha256': builder.sha256(data),
                                  'size': len(data)}
                       for relative, data in wifi.items()},
@@ -835,6 +852,71 @@ class LidarImageTests(unittest.TestCase):
         with self.assertRaises(builder.BuildError):
             builder.add_lidar_wifi_firmware(stage, {}, bad, licence)
         self.assertEqual(list(stage.iterdir()), [])
+
+    def test_importer_pins_name_the_product_bytes(self):
+        product = product_importer_bytes()
+        self.assertEqual(builder.PRODUCT_IMPORTER_SHA256,
+                         builder.sha256(product))
+        self.assertEqual(verifier.PRODUCT_IMPORTER_SHA256,
+                         builder.sha256(product))
+
+    def test_add_lidar_vendor_importer_replaces_the_shared_importer(self):
+        stage = self.directory / 'importer-stage'
+        destination = stage / builder.PRODUCT_IMPORTER_PATH
+        destination.parent.mkdir(parents=True)
+        shared_importer = (SIBLING_OVERLAY / 'libreecho-vendor-import').read_bytes()
+        destination.write_bytes(shared_importer)
+        manifest: dict[str, object] = {
+            'overlay': {'libreecho-vendor-import': {
+                'sha256': builder.sha256(shared_importer),
+                'size': len(shared_importer), 'mode': '0755'}},
+            'wifi_firmware': {},
+        }
+        builder.add_lidar_vendor_importer(stage, manifest)
+        product = product_importer_bytes()
+        self.assertEqual(destination.read_bytes(), product)
+        self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o755)
+        record = {'sha256': builder.sha256(product), 'size': len(product),
+                  'mode': '0755'}
+        self.assertEqual(manifest['overlay']['libreecho-vendor-import'], record)
+        self.assertEqual(manifest['wifi_firmware']['importer'],
+                         {'path': '/' + builder.PRODUCT_IMPORTER_PATH,
+                          **record})
+
+    def test_verifier_rejects_the_shared_importer_in_a_lidar_image(self):
+        # The shipped v0.2.104 regression: the image carried the shared
+        # importer at the installed path and the manifest described it
+        # faithfully.  The verifier must reject it because the shared importer
+        # cannot read the import profile, so the Wi-Fi gate never runs.
+        entries, overlay, symlinks = staged_overlay(self.directory)
+        shared_importer = (SIBLING_OVERLAY / 'libreecho-vendor-import').read_bytes()
+        # The bootctl gate runs first; give this fixture the Lidar marker so
+        # the test reaches the importer contract, not the pre-existing fixture
+        # gap the rest of the suite pins.
+        bootctl = make_elf32_arm() + b'/dev/mmcblk0p12\x00'
+        bootctl_sha = builder.sha256(bootctl)
+        entries = [(name, mode, bootctl
+                    if name == 'usr/local/sbin/libreecho-bootctl'
+                    else shared_importer
+                    if name == builder.PRODUCT_IMPORTER_PATH else data)
+                   for name, mode, data in entries]
+        overlay['libreecho-vendor-import'] = {
+            'sha256': builder.sha256(shared_importer),
+            'size': len(shared_importer), 'mode': '0755'}
+        ramdisk = builder.compress_ramdisk(make_cpio(entries))
+        boot, record = builder.build_image(self.kernel, self.dtb, ramdisk)
+        manifest = build_manifest(record, ramdisk, symlinks, overlay,
+                                  self.applets, self.elf_sha, self.ota_key_sha)
+        manifest['ota']['tools']['bootctl']['sha256'] = bootctl_sha
+        manifest['wifi_firmware']['importer'] = {
+            'path': '/' + builder.PRODUCT_IMPORTER_PATH,
+            'sha256': builder.sha256(shared_importer),
+            'size': len(shared_importer), 'mode': '0755'}
+        manifest['output']['sha256'] = builder.sha256(boot)
+        with self.assertRaises(verifier.VerifyError) as caught:
+            self.verify(boot, manifest, ramdisk=ramdisk,
+                        expected_extra={'bootctl': bootctl_sha})
+        self.assertIn('product vendor importer', str(caught.exception))
 
     def test_verifier_rejects_a_parser_that_drops_the_target_slug(self):
         # An intact target file can still sit beside a loader that drops its

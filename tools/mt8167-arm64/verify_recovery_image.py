@@ -103,6 +103,12 @@ IMPORT_PROFILE_BYTES = (
     b'verification=lidar-hash-pinned-ram-per-unit-calibration\n'
 )
 IMPORT_PROFILE_PATH = 'etc/libreecho/vendor-assets/import-profile'
+# Only the product importer reads the import profile; the shared importer
+# cannot, and shipping it silently skips the vendor import and the Wi-Fi gate.
+PRODUCT_IMPORTER_PATH = 'usr/local/sbin/libreecho-vendor-import'
+PRODUCT_IMPORTER_SHA256 = (
+    '50f3314386c0fb982ee16c43ac927c381fe92fed1433161583cfb32a954d401c'
+)
 # The shared control plane sources product hooks by name, so an image is only
 # correct when the call sites and the staged hook set agree.
 SHARED_INIT_HOOKS = ('wireless-activate', 'wireless-post-activate',
@@ -436,6 +442,24 @@ def validate_initramfs(ramdisk: bytes, manifest: dict[str, Any], target: str,
                 fail(f'Wi-Fi patch member {relative} is not the pinned blob')
         if relative.endswith('LICENCE.mediatek') and not member.data:
             fail('Wi-Fi licence member is empty')
+    importer_record = wifi.get('importer')
+    if (not isinstance(importer_record, dict)
+            or importer_record.get('path') != '/' + PRODUCT_IMPORTER_PATH
+            or importer_record.get('sha256') != PRODUCT_IMPORTER_SHA256
+            or importer_record.get('mode') != '0755'):
+        fail('manifest does not record the product vendor importer')
+    importer = require_member(entries, PRODUCT_IMPORTER_PATH,
+                              PRODUCT_IMPORTER_SHA256, 0o755)
+    if importer_record.get('size') != len(importer.data):
+        fail('vendor importer size differs from the manifest')
+    overlay_record = manifest.get('overlay')
+    overlay_record = (overlay_record.get('libreecho-vendor-import')
+                      if isinstance(overlay_record, dict) else None)
+    if (not isinstance(overlay_record, dict)
+            or overlay_record.get('sha256') != PRODUCT_IMPORTER_SHA256
+            or overlay_record.get('size') != len(importer.data)
+            or overlay_record.get('mode') != '0755'):
+        fail('overlay vendor importer record does not describe the product importer')
     for name in entries:
         base = name.rsplit('/', 1)[-1]
         if name in WIFI_FORBIDDEN_MEMBERS or (

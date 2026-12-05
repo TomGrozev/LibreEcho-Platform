@@ -118,6 +118,14 @@ IMPORT_PROFILE_BYTES = (
     b'verification=lidar-hash-pinned-ram-per-unit-calibration\n'
 )
 IMPORT_PROFILE_PATH = 'etc/libreecho/vendor-assets/import-profile'
+# The shared importer has no import-profile support.  The Lidar overlay
+# installs the product importer at the same path the shared builder stages, so
+# the bytes at that path are part of this image's contract.
+PRODUCT_IMPORTER = SIBLING / 'initramfs' / 'product' / 'libreecho-vendor-import'
+PRODUCT_IMPORTER_PATH = 'usr/local/sbin/libreecho-vendor-import'
+PRODUCT_IMPORTER_SHA256 = (
+    '50f3314386c0fb982ee16c43ac927c381fe92fed1433161583cfb32a954d401c'
+)
 # Product hooks the shared control plane sources by name (see HOOKS.md beside
 # the shared initramfs).  An image that ships one of these names behaves
 # differently, so the set is fixed and staged executable into this directory.
@@ -510,6 +518,36 @@ def add_lidar_wifi_firmware(stage: Path, manifest: dict[str, object],
                            'size': len(IMPORT_PROFILE_BYTES)},
         'files': records,
     }
+
+
+def add_lidar_vendor_importer(stage: Path, manifest: dict[str, object]) -> None:
+    """Replace the shared vendor importer with the profile-aware product one.
+
+    The shared builder stages the shared importer at the installed path and
+    records its digest in the overlay record.  The Lidar image must ship the
+    product importer there instead, so both records are rewritten to describe
+    the bytes that actually ship.
+    """
+    source = PRODUCT_IMPORTER
+    if source.is_symlink() or not source.is_file():
+        raise BuildError(f'Lidar vendor importer is not a regular file: {source}')
+    data = read(source)
+    require_hash('Lidar vendor importer', data, PRODUCT_IMPORTER_SHA256)
+    destination = stage / PRODUCT_IMPORTER_PATH
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes(data)
+    destination.chmod(0o755)
+    overlay = manifest.get('overlay')
+    if not isinstance(overlay, dict):
+        raise BuildError('manifest lacks the overlay record')
+    overlay['libreecho-vendor-import'] = {'sha256': sha256(data),
+                                          'size': len(data), 'mode': '0755'}
+    wifi = manifest.get('wifi_firmware')
+    if not isinstance(wifi, dict):
+        raise BuildError('manifest lacks the Wi-Fi firmware record')
+    wifi['importer'] = {'path': '/' + PRODUCT_IMPORTER_PATH,
+                        'sha256': sha256(data), 'size': len(data),
+                        'mode': '0755'}
 
 
 def add_lidar_hooks(stage: Path, manifest: dict[str, object]) -> None:
@@ -910,6 +948,7 @@ def main() -> None:
                             args.target_descriptor_sha256)
         add_lidar_wifi_firmware(stage, manifest, args.wifi_patch.resolve(),
                                 args.wifi_licence.resolve())
+        add_lidar_vendor_importer(stage, manifest)
         if args.wpa_supplicant is not None:
             add_lidar_network(stage, manifest, args.wpa_supplicant.resolve())
         audio_labels = ('tinyplay', 'tinycap', 'tinymix')
