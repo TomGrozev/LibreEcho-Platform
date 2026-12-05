@@ -78,12 +78,23 @@ lidar_radio_bringup()
         log lidar-wlan-already-bound
         return 0
     fi
-    if printf '%s' "$lidar_wlan_dev" > \
-            "$LIDAR_SDIO_ROOT/drivers/mt7668_sdio/bind" \
-            2>/tmp/wifi-lidar-bind.log; then
+    # stderr is redirected first so a failed open of the bind node is
+    # captured too, not only a write the driver refuses.
+    if printf '%s' "$lidar_wlan_dev" 2>/tmp/wifi-lidar-bind.log > \
+            "$LIDAR_SDIO_ROOT/drivers/mt7668_sdio/bind"; then
         log "lidar-wlan-bound:$lidar_wlan_dev"
     else
         log wifi-lidar-bind-failed
+        # /tmp and the kernel ring die with the rollback reboot, so the
+        # driver's refusal reason is otherwise lost. The detail is the write's
+        # error plus the kernel tail, where mt7668_sdio logs why probe failed.
+        if command -v persist_failure_log >/dev/null 2>&1; then
+            lidar_record=$(persist_failure_log wifi-lidar-bind-failed "$(
+                $BB cat /tmp/wifi-lidar-bind.log 2>/dev/null
+                echo "--- dmesg"
+                $BB dmesg 2>/dev/null | $BB tail -c 1600)")
+            [ -z "$lidar_record" ] || log "wifi-lidar-bind-failure-record:$lidar_record"
+        fi
         return 7
     fi
     return 0

@@ -67,7 +67,8 @@ class LidarWorkerRadioPathTests(unittest.TestCase):
                    hci0: bool = False,
                    bt_bound: bool = True,
                    sdio: bool = True,
-                   wlan0: bool = True) -> dict:
+                   wlan0: bool = True,
+                   bind_fails: bool = False) -> dict:
         init = INIT.read_text()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -88,6 +89,11 @@ class LidarWorkerRadioPathTests(unittest.TestCase):
                              "drivers/btmtksdio/bind",
                              "drivers/btmtksdio/unbind"):
                 (root / "sys/bus/sdio" / relative).touch()
+            if bind_fails:
+                # A directory makes the bind write fail like a refused probe.
+                bind_node = root / "sys/bus/sdio/drivers/mt7668_sdio/bind"
+                bind_node.unlink()
+                bind_node.mkdir()
             if bt_bound and sdio:
                 (root / "sys/bus/sdio/drivers/btmtksdio" / names["bt"]).touch()
             if hci0:
@@ -187,11 +193,17 @@ class LidarWorkerRadioPathTests(unittest.TestCase):
                 "RECOVERY_WIFI_FAILED_MARKER=\"$SB/run/wifi-worker-failed\"\n"
                 "VENDOR_ASSETS_OK=1\n"
                 "log() { printf 'log:%s\\n' \"$1\"; }\n"
+                "persist_failure_log() {\n"
+                "    printf 'reason=%s\\n%s\\n' \"$1\" \"$2\" > \"$SB/failure-record\"\n"
+                "    echo failure-1-1.log\n"
+                "}\n"
                 + functions
                 + "\n" + call + "\nprintf 'worker_rc=%s\\n' \"$?\"\n")
             result = subprocess.run(["sh", "-c", script], capture_output=True,
                                     text=True, env=dict(os.environ))
             failed_marker = root / "run/wifi-worker-failed"
+            wlan_bind = root / "sys/bus/sdio/drivers/mt7668_sdio/bind"
+            record = root / "failure-record"
             return {
                 "stdout": result.stdout,
                 "stderr": result.stderr,
@@ -202,14 +214,15 @@ class LidarWorkerRadioPathTests(unittest.TestCase):
                 "wlan0_marker": (root / "run/wlan0-ready").exists(),
                 "failed_marker": (failed_marker.read_text().strip()
                                   if failed_marker.exists() else ""),
-                "wlan_bind": (root / "sys/bus/sdio/drivers/mt7668_sdio"
-                              / "bind").read_text(),
+                "wlan_bind": (wlan_bind.read_text()
+                              if wlan_bind.is_file() else ""),
                 "bt_bound": (root / "sys/bus/sdio/drivers/btmtksdio"
                              / names["bt"]).exists(),
                 "bt_unbind": (root / "sys/bus/sdio/drivers/btmtksdio"
                               / "unbind").read_text(),
                 "bt_rebind": (root / "sys/bus/sdio/drivers/btmtksdio"
                               / "bind").read_text(),
+                "failure_record": record.read_text() if record.exists() else "",
             }
 
     def test_hci0_ready_binds_wlan_without_releasing_bluetooth(self) -> None:
@@ -280,6 +293,21 @@ class LidarWorkerRadioPathTests(unittest.TestCase):
         self.assertIn("log:wifi-lidar-sdio-function-absent\n", run["stdout"])
         self.assertEqual(run["failed_marker"], "6")
         self.assertEqual(run["wlan_bind"], "")
+
+    def test_refused_wlan_bind_persists_the_reason(self) -> None:
+        # The rollback reboot wipes /tmp and the kernel ring, so the refusal
+        # must reach the persistent failure record before the hook returns.
+        run = self.run_worker(recovery=False, packaged_profile=True,
+                              entry="activation", hci0=True, bind_fails=True)
+        self.assertEqual(run["rc"], "worker_rc=7",
+                         run["stdout"] + run["stderr"])
+        self.assertEqual(run["failed_marker"], "7")
+        self.assertTrue(run["failure_record"].startswith(
+            "reason=wifi-lidar-bind-failed\n"), run["failure_record"])
+        self.assertIn("Is a directory", run["failure_record"])
+        self.assertIn("--- dmesg", run["failure_record"])
+        self.assertIn("log:wifi-lidar-bind-failure-record:failure-1-1.log\n",
+                      run["stdout"])
 
     def test_absent_hooks_leave_the_shared_default(self) -> None:
         # The same shared sequence with no hook directory must run the MT8163
