@@ -65,10 +65,11 @@ umask 022
 # Product-specific behaviour enters the shared control plane only as a named
 # hook file in the image's hook directory.  A hook runs in a subshell of init,
 # so its exit, a syntax error or a failing command cannot end PID 1.  It still
-# shares log() and BB; state a later hook needs must go through a file or the
-# environment.  Its status becomes le_hook's status.  Status 1 means "this
-# image has no such hook"; every call site then runs the shared default, so
-# hooks reserve 1 for that purpose.
+# shares log() and BB; it does not inherit init's variables, so state a later
+# hook needs must go through a file, for example under /run.  Its status
+# becomes le_hook's status.  Status 1 means "this image has no such hook";
+# every call site then runs the shared default, so hooks reserve 1 for that
+# purpose.
 LE_HOOK_DIR=${LE_HOOK_DIR:-/usr/local/lib/libreecho/hooks}
 le_hook()
 {

@@ -9,9 +9,11 @@ image ships a named hook and the shared script calls it.
 - Hooks live in `/usr/local/lib/libreecho/hooks/<name>` (override the directory
   with `LE_HOOK_DIR` for tests).
 - `le_hook NAME` is defined in `libreecho-init` and `libreecho-wifi`.  It
-  returns 1 when the file is absent; otherwise it sources the file **in the
-  calling shell** and returns the file's status.  Sourcing keeps `BB`, `log`,
-  `CONF` and image policy available, and lets one hook pass state to the next.
+  returns 1 when the file is absent; otherwise it runs the file **in a
+  subshell** and returns the file's status.  The subshell keeps a broken hook
+  from ending PID 1, and it keeps `BB`, `log`, `CONF` and image policy
+  available.  It does not inherit init's variables, so a hook that must pass
+  state to a later hook writes a file, for example under `/run/libreecho`.
 - Status 1 means "this image has no such hook".  Call sites fall back to the
   shared default on 1, so a present hook must never return 1 for a real
   outcome; pick another non-zero status.
