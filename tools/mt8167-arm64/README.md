@@ -90,6 +90,42 @@ extent in its own header, while the MT8163 `zImage` self-decompresses and had
 to be bounded from symbols.  `image_size` normally includes BSS, so it is the
 right bound.  A future kernel that lies in that field needs a new contract.
 
+## Boot layouts and stores
+
+`libreecho-bootctl` recognises three layouts.  It validates the Amonet contract
+set first and unchanged, then the pinned MT8163 set, then the Lidar set, and
+reports which one matched as `boot_layout=`.  Probing a layout the unit does not
+use stays quiet, and a unit matching none fails closed with the Amonet contract
+diagnostics.
+
+The Echo Plus 2nd Gen GPT measured from the live unit has no wrapper partitions
+and no `recovery` partition.  The stores are `boot_a` (`/dev/mmcblk0p10`, 32768
+sectors) and `boot_b` (`/dev/mmcblk0p11`, 32768 sectors).  `misc`
+(`/dev/mmcblk0p8`) is 1024 sectors, not 1025, and p12 is `swdl` at 65536 sectors
+where the MT8163 GPT has `recovery`.  `persist` is p9 and `userdata` is p16.  The
+Lidar table carries the shared userdata floor, 2137088 sectors, and
+`partition_sectors_match` accepts the live GPT size anywhere from that floor to
+33554432 sectors: 9647071 on the reviewed unit, 9974751 on the unit whose boot
+areas are 4 MiB.
+
+Lidar starts as `boot_store_mode=slotted` because whether its LK loads `boot_b`
+for suffix B is not yet measured.  The decision lives in one entry of the
+`partitions_lidar` table in `libreecho_bootctl.c`; a hardware result flips that
+entry to `fixed-a` without touching the rest of the tool.  Lidar reports
+`boot_layout=lidar`, `slot_a_image=/dev/mmcblk0p10`, and
+`slot_b_image=/dev/mmcblk0p11`, with `wrapper_a=-` and `wrapper_b=-`.
+
+The Amazon BCB is 7 bytes at offset `0x360` in `misc`: 1025 sectors on the
+MT8163 layouts and 1024 on Lidar.
+
+On Lidar, `/tmp/reboot.request` with the bootloader value takes a different
+route from the MT8163 layouts.  `libreecho-bootctl reboot-bootloader` opens no
+partition: it calls `sync()` and then
+`reboot(LINUX_REBOOT_CMD_RESTART2, "bootloader")`.  The kernel exposes bit 2 of
+the TOPRGU NONRST2 register through `syscon-reboot-mode` as that mode, and stock
+LK enters fastboot when the bit survives the watchdog reset.  If the syscall
+returns, the tool reports an error; a successful request never returns.
+
 ## Build
 
 Inputs that are not in the repository must be supplied.  Component hashes are

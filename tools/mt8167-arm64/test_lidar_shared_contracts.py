@@ -114,7 +114,7 @@ class LidarParserTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             target = root / 'target'
-            target.write_text('target_id=lidar\n')
+            target.write_text('target_id=not_a_board\n')
             source = (SHARED / 'initramfs/libreecho-init').read_text()
             body = function(source, 'load_image_target')
             body = body.replace('/etc/libreecho/target', shlex.quote(str(target)))
@@ -370,7 +370,7 @@ class LidarInstallTests(integration.UpdaterFixture):
                          ['transaction:verify-running', 'bootctl:confirm:b', 'transaction:commit'])
 
 
-IMPORTER = SHARED / 'initramfs/libreecho-vendor-import'
+IMPORTER = SHARED / 'initramfs/product/libreecho-vendor-import'
 VENDOR_ASSETS = HERE / 'initramfs/vendor-assets'
 PRODUCT_SPEC = VENDOR_ASSETS / 'lidar-mt7668-stock-v1.tsv'
 PRODUCT_BUNDLE = 'lidar-mt7668-stock-v1'

@@ -124,6 +124,7 @@ load_image_target()
     case "$TARGET_ID" in
         radar_puffin) default_slug=radar-puffin ;;
         biscuit) default_slug=biscuit ;;
+        lidar) default_slug=lidar ;;
         *) TARGET_ID=; TARGET_SLUG=; return 1 ;;
     esac
     case "$TARGET_SLUG" in

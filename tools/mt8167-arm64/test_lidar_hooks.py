@@ -66,7 +66,8 @@ class LidarWorkerRadioPathTests(unittest.TestCase):
                    lidar_firmware: bool = True,
                    hci0: bool = False,
                    bt_bound: bool = True,
-                   sdio: bool = True) -> dict:
+                   sdio: bool = True,
+                   wlan0: bool = True) -> dict:
         init = INIT.read_text()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -102,7 +103,8 @@ class LidarWorkerRadioPathTests(unittest.TestCase):
                 (root / "etc/wifi/wpa_supplicant.conf").write_text(
                     "ssid=test\n")
             # The driver registers wlan0 during the WMT/SDIO activation.
-            (root / "sys/class/net/wlan0").touch()
+            if wlan0:
+                (root / "sys/class/net/wlan0").touch()
             if recovery:
                 (root / "run/recovery-mode").write_text(
                     "libreecho-recovery-v1\n")
@@ -235,6 +237,20 @@ class LidarWorkerRadioPathTests(unittest.TestCase):
         self.assertIn("log:lidar-bt-rebound-after-wlan:mmc2:0001:2\n",
                       run["stdout"])
         self.assertFalse(run["wmt_configured"])
+
+    def test_wlan0_timeout_still_rebinds_bluetooth(self) -> None:
+        # The post-activation hook runs from the timeout path too, and it must
+        # find the released device in the /run file across the subshell.
+        run = self.run_worker(recovery=False, packaged_profile=True,
+                              hci0=False, wlan0=False)
+        self.assertEqual(run["rc"], "worker_rc=1",
+                         run["stdout"] + run["stderr"])
+        self.assertIn("log:wlan0-registration-timeout\n", run["stdout"])
+        self.assertEqual(run["bt_unbind"], "mmc2:0001:2")
+        self.assertEqual(run["bt_rebind"], "mmc2:0001:2")
+        self.assertIn("log:lidar-bt-rebound-after-wlan:mmc2:0001:2\n",
+                      run["stdout"])
+        self.assertFalse(run["client_started"])
 
     def test_unbound_bluetooth_is_not_released_again(self) -> None:
         run = self.run_worker(recovery=False, packaged_profile=True,

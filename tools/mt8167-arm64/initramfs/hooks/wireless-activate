@@ -9,7 +9,9 @@ LIDAR_SDIO_ROOT=${LIDAR_SDIO_ROOT:-/sys/bus/sdio}
 LIDAR_BLUETOOTH_ROOT=${LIDAR_BLUETOOTH_ROOT:-/sys/class/bluetooth}
 LIDAR_FIRMWARE_ROOT=${LIDAR_FIRMWARE_ROOT:-/lib/firmware}
 LIDAR_BT_WAIT=${LIDAR_BT_WAIT:-15}
-LIDAR_BT_REBIND=
+# Hooks run in a subshell, so the device is not handed over in a variable.
+# The post-activation hook reads this file instead.
+LIDAR_BT_REBIND_FILE=${LIDAR_BT_REBIND_FILE:-/run/libreecho/lidar-bt-rebind}
 
 lidar_sdio_devices()
 {
@@ -44,7 +46,7 @@ lidar_radio_bringup()
         log wifi-lidar-sdio-function-absent
         return 6
     }
-    LIDAR_BT_REBIND=
+    $BB rm -f "$LIDAR_BT_REBIND_FILE" 2>/dev/null
     lidar_wait=0
     while [ "$lidar_wait" -lt "$LIDAR_BT_WAIT" ] &&
             [ ! -e "$LIDAR_BLUETOOTH_ROOT/hci0" ]; do
@@ -58,7 +60,12 @@ lidar_radio_bringup()
         if printf '%s' "$lidar_bt_dev" > \
                 "$LIDAR_SDIO_ROOT/drivers/btmtksdio/unbind" \
                 2>/tmp/wifi-lidar-bt-unbind.log; then
-            LIDAR_BT_REBIND=$lidar_bt_dev
+            $BB mkdir -p "${LIDAR_BT_REBIND_FILE%/*}" 2>/dev/null
+            printf '%s' "$lidar_bt_dev" > "$LIDAR_BT_REBIND_FILE" \
+                2>/tmp/wifi-lidar-bt-rebind-state.log || {
+                log wifi-lidar-bt-rebind-state-failed
+                return 6
+            }
             log lidar-bt-unbound-before-wlan
         else
             log wifi-lidar-bt-unbind-failed
