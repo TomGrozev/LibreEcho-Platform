@@ -47,6 +47,7 @@ LIDAR_LAYOUT = (
     "capture_adcs=ADC1,ADC2,ADC3,ADC4\n"
     "capture_left_switch_template=%s Left Input DIF_2L_3L Capture Switch\n"
     "capture_right_switch_template=%s Right Input DIF_2R_3R Capture Switch\n"
+    "capture_mute_switch_template=%s PGA Capture Switch\n"
     "capture_volume_template=%s PGA Capture Volume\n")
 LIDAR_PROFILE = LIDAR_REQUIRED + LIDAR_LAYOUT
 LIDAR_DEFAULT = ("chain=0 flat=1 gain=6 pre=1.000 bass=0.00 lidar=1 card=0 dev=0"
@@ -113,6 +114,10 @@ def check_lidar_profile(text: str) -> None:
              None, None, None), LIDAR_REJECTED),
         "lidar_template_percent_d": (
             (LIDAR_PROFILE.replace("%s Left Input", "%d Left Input"),
+             None, None, None), LIDAR_REJECTED),
+        "lidar_mute_template_without_slot": (
+            (LIDAR_PROFILE.replace("%s PGA Capture Switch",
+                                   "PGA Capture Switch"),
              None, None, None), LIDAR_REJECTED),
         "lidar_template_oversize": (
             (LIDAR_PROFILE.replace(

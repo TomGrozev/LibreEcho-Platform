@@ -70,7 +70,8 @@ AUDIO_KEYS = (
     'output_route_control', 'output_route_value', 'output_route_disabled_value',
     'playback_switch_control', 'output_mixer_left', 'output_mixer_right',
     'capture_adcs', 'capture_left_switch_template',
-    'capture_right_switch_template', 'capture_volume_template',
+    'capture_right_switch_template', 'capture_mute_switch_template',
+    'capture_volume_template',
 )
 TARGETS = {
     'lidar': {
@@ -102,7 +103,9 @@ TARGETS = {
             'aec_rate': 48000, 'aec_channels': 2, 'aec_format': 's16_le',
             # First boot starts at the -40 dB point of the logical taper;
             # cues sit at -6 dBFS peak.  The mixer names below are the
-            # AIC32x4 controls Amazon's boot sequence drives.
+            # AIC32x4 controls Amazon's boot sequence drives.  audiod's mic
+            # mute drives the PGA switch; the left/right templates are
+            # micd's input routing.
             'default_volume': 35, 'chirp_amplitude': 16384.0,
             'output_route_control': 'Output Route',
             'output_route_value': 'Speaker',
@@ -115,6 +118,7 @@ TARGETS = {
                 '%s Left Input DIF_2L_3L Capture Switch',
             'capture_right_switch_template':
                 '%s Right Input DIF_2R_3R Capture Switch',
+            'capture_mute_switch_template': '%s PGA Capture Switch',
             'capture_volume_template': '%s PGA Capture Volume',
         },
         'partitions': PARTITIONS,
@@ -210,7 +214,8 @@ def validate_audio(audio: dict) -> dict:
         _text(audio, key)
     _adc_list(audio, 'capture_adcs')
     for key in ('capture_left_switch_template',
-                'capture_right_switch_template', 'capture_volume_template'):
+                'capture_right_switch_template',
+                'capture_mute_switch_template', 'capture_volume_template'):
         _template(audio, key)
     return audio
 

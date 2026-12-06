@@ -2451,7 +2451,8 @@ static int load_audio_profile(const char *path, struct speaker_profile *out)
 		K_OUTPUT_ROUTE_DISABLED_VALUE, K_PLAYBACK_SWITCH_CONTROL,
 		K_OUTPUT_MIXER_LEFT, K_OUTPUT_MIXER_RIGHT,
 		K_CAPTURE_ADCS, K_CAPTURE_LEFT_SWITCH_TEMPLATE,
-		K_CAPTURE_RIGHT_SWITCH_TEMPLATE, K_CAPTURE_VOLUME_TEMPLATE,
+		K_CAPTURE_RIGHT_SWITCH_TEMPLATE, K_CAPTURE_MUTE_SWITCH_TEMPLATE,
+		K_CAPTURE_VOLUME_TEMPLATE,
 		K_N
 	};
 	/* The original seven keys are required; the layout keys are optional
@@ -2474,7 +2475,8 @@ static int load_audio_profile(const char *path, struct speaker_profile *out)
 		"output_route_disabled_value", "playback_switch_control",
 		"output_mixer_left", "output_mixer_right",
 		"capture_adcs", "capture_left_switch_template",
-		"capture_right_switch_template", "capture_volume_template",
+		"capture_right_switch_template", "capture_mute_switch_template",
+		"capture_volume_template",
 	};
 	enum { K_REQUIRED = K_LO_GAIN };
 	char text[2048], *line, *save = NULL;
@@ -2667,6 +2669,7 @@ static int load_audio_profile(const char *path, struct speaker_profile *out)
 			break;
 		case K_CAPTURE_LEFT_SWITCH_TEMPLATE:
 		case K_CAPTURE_RIGHT_SWITCH_TEMPLATE:
+		case K_CAPTURE_MUTE_SWITCH_TEMPLATE:
 		case K_CAPTURE_VOLUME_TEMPLATE:
 			if (!profile_template(value))
 				return 0;

@@ -752,6 +752,7 @@ class LidarImageTests(unittest.TestCase):
             'capture_adcs=ADC1,ADC2,ADC3,ADC4',
             'capture_left_switch_template=%s Left Input DIF_2L_3L Capture Switch',
             'capture_right_switch_template=%s Right Input DIF_2R_3R Capture Switch',
+            'capture_mute_switch_template=%s PGA Capture Switch',
             'capture_volume_template=%s PGA Capture Volume',
         ):
             self.assertIn(expected, lines)
@@ -773,6 +774,8 @@ class LidarImageTests(unittest.TestCase):
             ('capture_left_switch_template', '%s %s Left Input'),
             ('capture_left_switch_template', '%d Left Input'),
             ('capture_right_switch_template', 'x' * 97),
+            ('capture_mute_switch_template', 'PGA Capture Switch'),
+            ('capture_mute_switch_template', '%s %s PGA Capture Switch'),
             ('capture_volume_template', '%s PGA Capture Volume %'),
             ('extra', 1),
         ):
