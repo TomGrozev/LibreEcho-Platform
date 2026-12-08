@@ -394,6 +394,15 @@ static const char *const event_names[EV_COUNT] = {
 	"resync", "flush"
 };
 
+/* Identity of the AirPlay session marker.  The --start hook writes a session
+ * token; a replaced marker is a new session even when ext4 reuses the inode
+ * within the same timestamp tick, so the token is the identity and empty or
+ * foreign-content markers fall back to the stat fields. */
+struct airplay_marker {
+	struct stat st;
+	char token[SESSION_TOKEN_LENGTH + 1];
+};
+
 struct forwarder {
 	int input;
 	int output;
@@ -407,7 +416,7 @@ struct forwarder {
 	unsigned char carry[FRAME_BYTES];
 	size_t carry_len;
 	/* The session the held bytes belong to. */
-	struct stat data_marker;
+	struct airplay_marker data_marker;
 	int have_marker;
 	/* Session tracking for events and the status file. */
 	int session_active;
@@ -480,16 +489,59 @@ static void event_tick(struct forwarder *f, uint64_t now)
 			event_emit(f, (enum event_kind)kind, now);
 }
 
-static int marker_present(struct stat *marker)
+static int marker_token_valid(const char *text, size_t length)
 {
-	return lstat(DEFAULT_AIRPLAY_ACTIVE_FILE, marker) == 0 && S_ISREG(marker->st_mode);
+	size_t i;
+
+	if (length != SESSION_TOKEN_LENGTH + 1 ||
+	    text[SESSION_TOKEN_LENGTH] != '\n')
+		return 0;
+	for (i = 0; i < SESSION_TOKEN_LENGTH; ++i)
+		if (!((text[i] >= '0' && text[i] <= '9') ||
+		      (text[i] >= 'a' && text[i] <= 'f')))
+			return 0;
+	return 1;
 }
 
-static int same_marker(const struct stat *a, const struct stat *b)
+static int marker_present(struct airplay_marker *marker)
 {
-	return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
-	       a->st_ctim.tv_sec == b->st_ctim.tv_sec &&
-	       a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+	char text[SESSION_TOKEN_LENGTH + 1];
+	struct stat st;
+	int fd;
+
+	fd = open(DEFAULT_AIRPLAY_ACTIVE_FILE,
+		  O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0)
+		return 0;
+	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+		close(fd);
+		return 0;
+	}
+	marker->st = st;
+	marker->token[0] = '\0';
+	if (st.st_size == (off_t)sizeof(text) &&
+	    read(fd, text, sizeof(text)) == (ssize_t)sizeof(text) &&
+	    marker_token_valid(text, sizeof(text))) {
+		memcpy(marker->token, text, SESSION_TOKEN_LENGTH);
+		marker->token[SESSION_TOKEN_LENGTH] = '\0';
+	}
+	close(fd);
+	return 1;
+}
+
+static int same_marker(const struct airplay_marker *a,
+		       const struct airplay_marker *b)
+{
+	/* The writer bumps the token for every new session, so it identifies a
+	 * marker independently of the inode. */
+	if (a->token[0] && b->token[0])
+		return strcmp(a->token, b->token) == 0;
+	return a->st.st_dev == b->st.st_dev && a->st.st_ino == b->st.st_ino &&
+	       a->st.st_size == b->st.st_size &&
+	       a->st.st_mtim.tv_sec == b->st.st_mtim.tv_sec &&
+	       a->st.st_mtim.tv_nsec == b->st.st_mtim.tv_nsec &&
+	       a->st.st_ctim.tv_sec == b->st.st_ctim.tv_sec &&
+	       a->st.st_ctim.tv_nsec == b->st.st_ctim.tv_nsec;
 }
 
 static int fifo_bytes(int fd)
@@ -619,7 +671,8 @@ static void write_status(struct forwarder *f, int active)
 /* Reconcile the bridge's view of the session with the marker.  The one place
  * where held audio may be discarded: the session ended (marker gone) or was
  * replaced by a new one.  Safe with or without the session lock. */
-static void sync_session(struct forwarder *f, const struct stat *marker, int present)
+static void sync_session(struct forwarder *f,
+			 const struct airplay_marker *marker, int present)
 {
 	if (!present || (f->have_marker && !same_marker(marker, &f->data_marker))) {
 		if (f->session_active)
@@ -706,7 +759,7 @@ static void refresh_counters(struct forwarder *f)
 /* Session events and the status cadence. No lock: this only observes. */
 static void track_session(struct forwarder *f)
 {
-	struct stat marker;
+	struct airplay_marker marker;
 	uint64_t now = now_ms();
 	int present;
 
@@ -909,7 +962,7 @@ static int flush_pending(struct forwarder *f)
  * session. Returns 1 if they do. */
 static int session_still_ours(struct forwarder *f)
 {
-	struct stat marker;
+	struct airplay_marker marker;
 	int present = marker_present(&marker);
 
 	if (present && f->have_marker && same_marker(&marker, &f->data_marker))
@@ -989,7 +1042,7 @@ static int forward_stream(struct forwarder *f)
 		le_ad_bridge_begin(&f->delay);
 		n = read(f->input, stage, BUFFER_SIZE - f->carry_len);
 		if (n > 0) {
-			struct stat marker;
+			struct airplay_marker marker;
 			size_t total, whole;
 			int present = marker_present(&marker);
 
