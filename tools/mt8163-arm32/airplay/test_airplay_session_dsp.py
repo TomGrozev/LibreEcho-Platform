@@ -96,6 +96,12 @@ int main(void)
     int16_t output[PERIOD_SIZE * OUTPUT_CHANNELS];
     struct puffin_dynamics dyn; struct speaker_dsp dsp;
     size_t i; int reference, attenuated; int32_t smoothed = 32768;
+    /* Session tokens as the --start hook writes them.  The marker identity is
+     * the token, so a replacement is a new session even when ext4 hands the
+     * freed inode back within the same timestamp tick. */
+    static const char TOKEN_A[] = "0123456789abcdef0123456789abcdef\n";
+    static const char TOKEN_B[] = "fedcba9876543210fedcba9876543210\n";
+    static const char TOKEN_C[] = "00112233445566778899aabbccddeeff\n";
 #ifdef MUSIC_AVL_UP_RATIO
     avl_enabled = 0; /* music levelling has its own tests */
 #endif
@@ -118,7 +124,7 @@ int main(void)
     /* Start and first PCM arrive in one poll interval after a reset ack. */
     sources[SOURCE_AIRPLAY].airplay_reset_ready = 1;
     sources[SOURCE_AIRPLAY].airplay_reset_pending = 1;
-    put(root, "airplay.active", "");
+    put(root, "airplay.active", TOKEN_A);
     assert(write(pipes[SOURCE_AIRPLAY][1], samples, sizeof(samples)) == sizeof(samples));
     assert(read_sources(sources, root) >= 0);
     assert(source_period_ready(&sources[SOURCE_AIRPLAY]));
@@ -195,7 +201,7 @@ int main(void)
     /* Same surviving FIFO, second playback after another completed reset. */
     remove_file(root, "airplay.volume"); remove_file(root, "airplay.master");
     sources[SOURCE_AIRPLAY].airplay_reset_pending = 1;
-    put(root, "airplay.active", "");
+    put(root, "airplay.active", TOKEN_B);
     assert(read_sources(sources, root) >= 0);
     assert(!source_period_ready(&sources[SOURCE_AIRPLAY]));
     assert(write(pipes[SOURCE_AIRPLAY][1], samples, sizeof(samples)) == sizeof(samples));
@@ -207,7 +213,7 @@ int main(void)
     /* A replacement marker without an observed idle interval is ambiguous:
      * old PCM already in the FIFO must not be admitted to the successor. */
     remove_file(root, "airplay.active");
-    put(root, "airplay.active", "");
+    put(root, "airplay.active", TOKEN_C);
     assert(write(pipes[SOURCE_AIRPLAY][1], samples, sizeof(samples)) == sizeof(samples));
     assert(read_sources(sources, root) >= 0);
     assert(!source_period_ready(&sources[SOURCE_AIRPLAY]));
