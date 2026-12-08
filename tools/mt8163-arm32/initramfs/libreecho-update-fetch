@@ -76,7 +76,7 @@ candidate_release_tag()
 {
     value=$(sanitize_status_value "${1:-}")
     printf '%s\n' "$value" |
-        $BB grep -Eq '^(radar-puffin|biscuit)-(build|nightly)-[a-f0-9]{7}-[a-f0-9]{16}-[a-f0-9]{16}$' ||
+        $BB grep -Eq '^(radar-puffin|biscuit|libreecho)-(build|nightly)-[a-f0-9]{7}-[a-f0-9]{16}-[a-f0-9]{16}$' ||
         return 0
     printf '%s\n' "$value"
 }
@@ -318,7 +318,20 @@ resolve_dev_release()
     # Product releases are combined: one radar-puffin-* tag carries every
     # target, and each target's assets are named libreecho-<slug>-<build id>.
     load_fetch_target
-    url="$RELEASE_BASE/download/$DEV_RELEASE_TAG/libreecho-$TARGET_SLUG-${DEV_RELEASE_TAG#radar-puffin-}.ota.tar"
+    build_id=$(dev_build_id "$DEV_RELEASE_TAG") || return 1
+    url="$RELEASE_BASE/download/$DEV_RELEASE_TAG/libreecho-$TARGET_SLUG-$build_id.ota.tar"
+}
+
+dev_build_id()
+{
+    # Build id of a dev/nightly release tag, accepting both the legacy
+    # radar-puffin-* and the product-neutral libreecho-* scheme.  Both map to
+    # the same asset name: libreecho-<slug>-<build id>.ota.tar.
+    case "$1" in
+        radar-puffin-*) printf '%s\n' "${1#radar-puffin-}" ;;
+        libreecho-*) printf '%s\n' "${1#libreecho-}" ;;
+        *) return 1 ;;
+    esac
 }
 
 load_fetch_target()
@@ -345,7 +358,7 @@ read_dev_release_pointer()
         [ "$STREAM_SIZE" -gt 0 ] && [ "$STREAM_SIZE" -le 256 ] || die dev_discovery_size
     DEV_RELEASE_TAG=$($BB sed -n '1p' "$pointer")
     DEV_OTA_SHA256=$($BB sed -n '2p' "$pointer")
-    printf '%s\n' "$DEV_RELEASE_TAG" | $BB grep -Eq '^radar-puffin-(build|nightly)-[a-f0-9]{7}-[a-f0-9]{16}-[a-f0-9]{16}$' || die dev_discovery_tag
+    printf '%s\n' "$DEV_RELEASE_TAG" | $BB grep -Eq '^(radar-puffin|libreecho)-(build|nightly)-[a-f0-9]{7}-[a-f0-9]{16}-[a-f0-9]{16}$' || die dev_discovery_tag
     printf '%s\n' "$DEV_OTA_SHA256" | $BB grep -Eq '^[a-f0-9]{64}$' || die dev_discovery_hash
     [ "$(printf '%s\n%s\n' "$DEV_RELEASE_TAG" "$DEV_OTA_SHA256" | $BB wc -c)" -eq "$STREAM_SIZE" ] || die dev_discovery_format
     $BB rm -f "$pointer" "$CURL_HEADERS" "$CURL_STDERR"

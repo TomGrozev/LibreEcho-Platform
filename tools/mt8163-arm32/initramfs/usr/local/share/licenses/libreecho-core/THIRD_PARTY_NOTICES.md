@@ -8,7 +8,7 @@ recorded in `COMPONENTS.json`, the image manifest, and the release SPDX SBOM.
 
 ## Core operating system
 
-- **Linux 6.1 and MT8163 product drivers** — GPL-2.0-only. Exact corresponding
+- **Linux 6.18 and MT8163 product drivers**: GPL-2.0-only. Exact corresponding
   source: https://github.com/aslater3/LibreEcho-Linux
 - **LibreEcho Platform/initramfs tooling** — GPL-2.0-only. Exact corresponding
   source: https://github.com/aslater3/LibreEcho-Platform

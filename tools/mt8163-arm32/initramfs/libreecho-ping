@@ -115,12 +115,13 @@ channel()
 build()
 {
     # Short product commit of the running generation, from its signed
-    # release tag: radar-puffin-{build,nightly}-<7 hex>-<16 hex>-<16 hex>.
+    # release tag: radar-puffin-{build,nightly}-<7 hex>-<16 hex>-<16 hex>, or
+    # the product-neutral libreecho-{build,nightly}-<7 hex>-<16 hex>-<16 hex>.
     current=$($BB cat "$UPDATE_ROOT/current" 2>/dev/null)
     case "$current" in ''|.|..|*[!A-Za-z0-9._+~:-]*) return 1 ;; esac
     tag=$(value_of release "$GENERATIONS/$current/target.manifest")
     short=$(printf '%s\n' "$tag" |
-        $BB sed -nE 's/^radar-puffin-(build|nightly)-([0-9a-f]{7})-[0-9a-f]{16}-[0-9a-f]{16}$/\2/p')
+        $BB sed -nE 's/^(radar-puffin|libreecho)-(build|nightly)-([0-9a-f]{7})-[0-9a-f]{16}-[0-9a-f]{16}$/\3/p')
     [ -n "$short" ] || return 1
     echo "$short"
 }
