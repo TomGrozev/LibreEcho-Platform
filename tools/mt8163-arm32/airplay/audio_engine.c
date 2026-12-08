@@ -45,6 +45,8 @@
 
 #define DEFAULT_ROOT "/run/libreecho-audio"
 #define AIRPLAY_ACTIVE_FILE "airplay.active"
+/* The bridge's --start hook writes one 32-hex session token into the marker. */
+#define AIRPLAY_TOKEN_LENGTH 32
 #define AIRPLAY_VOLUME_FILE "airplay.volume"
 #define AIRPLAY_MASTER_FILE "airplay.master"
 #define AIRPLAY_RESET_FILE "airplay.reset"
@@ -673,6 +675,15 @@ enum source_role {
 	SOURCE_AIRPLAY
 };
 
+/* Identity of the AirPlay session marker.  A replaced marker is a new session
+ * even when ext4 hands the freed inode back within the same timestamp tick, so
+ * the token the bridge wrote is the identity; an empty or foreign-content
+ * marker falls back to the stat fields. */
+struct airplay_marker {
+	struct stat st;
+	char token[AIRPLAY_TOKEN_LENGTH + 1];
+};
+
 struct source_bus {
 	const char *name;
 	enum source_role role;
@@ -686,7 +697,7 @@ struct source_bus {
 	int airplay_reset_ready;
 	int airplay_reset_pending;
 	char airplay_reset_token[33];
-	struct stat airplay_marker;
+	struct airplay_marker airplay_marker;
 	int airplay_admitted;
 	int32_t airplay_last_gain;
 	unsigned int airplay_invalid_reads;
@@ -1728,19 +1739,62 @@ static int discard_disconnected_media(struct source_bus *media)
 	}
 }
 
-static int same_marker(const struct stat *a, const struct stat *b)
+static int marker_token_valid(const char *text, size_t length)
 {
-	return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
-	       a->st_ctim.tv_sec == b->st_ctim.tv_sec &&
-	       a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+	size_t i;
+
+	if (length != AIRPLAY_TOKEN_LENGTH + 1 ||
+	    text[AIRPLAY_TOKEN_LENGTH] != '\n')
+		return 0;
+	for (i = 0; i < AIRPLAY_TOKEN_LENGTH; ++i)
+		if (!((text[i] >= '0' && text[i] <= '9') ||
+		      (text[i] >= 'a' && text[i] <= 'f')))
+			return 0;
+	return 1;
 }
 
-static int airplay_marker_stat(const char *root, struct stat *marker)
+static int same_marker(const struct airplay_marker *a,
+		       const struct airplay_marker *b)
 {
+	/* The writer bumps the token for every new session, so it identifies a
+	 * marker independently of the inode. */
+	if (a->token[0] && b->token[0])
+		return strcmp(a->token, b->token) == 0;
+	return a->st.st_dev == b->st.st_dev && a->st.st_ino == b->st.st_ino &&
+	       a->st.st_size == b->st.st_size &&
+	       a->st.st_mtim.tv_sec == b->st.st_mtim.tv_sec &&
+	       a->st.st_mtim.tv_nsec == b->st.st_mtim.tv_nsec &&
+	       a->st.st_ctim.tv_sec == b->st.st_ctim.tv_sec &&
+	       a->st.st_ctim.tv_nsec == b->st.st_ctim.tv_nsec;
+}
+
+static int airplay_marker_read(const char *root, struct airplay_marker *marker)
+{
+	char text[AIRPLAY_TOKEN_LENGTH + 1];
 	char path[256];
-	int n = snprintf(path, sizeof(path), "%s/%s", root, AIRPLAY_ACTIVE_FILE);
-	return n > 0 && n < (int)sizeof(path) &&
-	       lstat(path, marker) == 0 && S_ISREG(marker->st_mode);
+	struct stat st;
+	int fd, n;
+
+	n = snprintf(path, sizeof(path), "%s/%s", root, AIRPLAY_ACTIVE_FILE);
+	if (n <= 0 || n >= (int)sizeof(path))
+		return 0;
+	fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0)
+		return 0;
+	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+		close(fd);
+		return 0;
+	}
+	marker->st = st;
+	marker->token[0] = '\0';
+	if (st.st_size == (off_t)sizeof(text) &&
+	    read(fd, text, sizeof(text)) == (ssize_t)sizeof(text) &&
+	    marker_token_valid(text, sizeof(text))) {
+		memcpy(marker->token, text, AIRPLAY_TOKEN_LENGTH);
+		marker->token[AIRPLAY_TOKEN_LENGTH] = '\0';
+	}
+	close(fd);
+	return 1;
 }
 
 /*
@@ -1762,11 +1816,12 @@ static int airplay_marker_stat(const char *root, struct stat *marker)
  * TTS, alarms and Sendspin are never cut.
  */
 static int g_airplay_marker_valid;
-static struct stat g_airplay_live_marker;
+static struct airplay_marker g_airplay_live_marker;
 static int g_airplay_drop_pending;
 static unsigned int g_airplay_drops, g_airplay_drops_shared;
 
-static void note_airplay_boundary(int airplay, const struct stat *marker)
+static void note_airplay_boundary(int airplay,
+				  const struct airplay_marker *marker)
 {
 	if (g_airplay_marker_valid &&
 	    (!airplay || !same_marker(marker, &g_airplay_live_marker))) {
@@ -1864,7 +1919,7 @@ static int read_sources(struct source_bus *sources, const char *root)
 {
 	const size_t period_bytes = PERIOD_SIZE * INPUT_CHANNELS * sizeof(int16_t);
 	struct source_bus *ap = &sources[SOURCE_AIRPLAY];
-	struct stat marker;
+	struct airplay_marker marker;
 	int airplay;
 	int phone;
 	unsigned int i;
@@ -1877,7 +1932,7 @@ static int read_sources(struct source_bus *sources, const char *root)
 
 	if (service_airplay_reset(ap, root) < 0)
 		ap->airplay_reset_ready = 0; /* fail only AirPlay, not priority buses */
-	airplay = ap->airplay_reset_ready && airplay_marker_stat(root, &marker);
+	airplay = ap->airplay_reset_ready && airplay_marker_read(root, &marker);
 	if (airplay && (!ap->airplay_session_seen ||
 	                !same_marker(&marker, &ap->airplay_marker)) &&
 	    !ap->airplay_reset_pending)
