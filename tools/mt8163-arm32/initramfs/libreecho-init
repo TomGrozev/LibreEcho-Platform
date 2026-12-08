@@ -1556,21 +1556,35 @@ start_wifi_network_sequence()
         wifi_profile=$packaged_wifi
         log wifi-packaged-profile-selected
     fi
-    # A recovery boot owns the radio for the access point and never starts the
-    # client supplicant, so it must not require a client profile to exist: a
-    # fresh device with no /data and no packaged profile is the normal recovery
-    # case, and the WMT initialization below must still run because that is
-    # what creates wlan0 for the AP capability probe and hostapd.  An ordinary
-    # boot still needs the profile for the client start and refuses to activate
-    # the radio without one.
-    if [ -z "$wifi_profile" ] && ! recovery_owns_radio; then
-        log wifi-profile-absent
-        return 2
+    # A product may activate its own wireless stack instead of the shared WMT
+    # choreography.  The hook runs before the client-profile gate: first-boot
+    # setup needs wlan0 for its setup access point and scan even when no client
+    # profile exists yet.  The hook returns 1 when absent, 0 when it handled the
+    # activation, or another status to stop the worker with that status.
+    le_hook wireless-activate
+    activate_rc=$?
+    recovery_boot=0
+    recovery_owns_radio && recovery_boot=1
+    # Without a product activation the shared sequence still needs a client
+    # profile.  A recovery boot owns the radio for the access point and never
+    # starts the client supplicant, so it must not require a profile: a fresh
+    # device with no /data and no packaged profile is the normal recovery case,
+    # and the WMT initialization below must still run because that is what
+    # creates wlan0 for the AP capability probe and hostapd.  An ordinary boot
+    # on an image without the hook still refuses to activate the radio.
+    if [ -z "$wifi_profile" ] && [ "$recovery_boot" -eq 0 ]; then
+        if [ "$activate_rc" -eq 1 ]; then
+            log wifi-profile-absent
+            return 2
+        fi
+        [ "$activate_rc" -eq 0 ] || return "$activate_rc"
     fi
     if [ -n "$wifi_profile" ]; then
         log wifi-profile-present
-    else
+    elif [ "$recovery_boot" -eq 1 ]; then
         log wifi-profile-absent-recovery-boot
+    else
+        log wifi-profile-absent-product-activation
     fi
     # Persist the selected profile path for the recovery handover.  networkd's
     # libreecho-recovery-net-down restarts the client service after the portal
@@ -1590,11 +1604,6 @@ start_wifi_network_sequence()
             log wifi-profile-record-failed
         fi
     fi
-    # A product may activate its own wireless stack instead of the shared WMT
-    # choreography.  The hook returns 1 when absent, 0 when it handled the
-    # activation, or another status to stop the worker with that status.
-    le_hook wireless-activate
-    activate_rc=$?
     if [ "$activate_rc" -eq 1 ]; then
     # This is the proven manual choreography from session e8c21eb3bbae:
     # stock-compatible configure-only init, stale-launcher cleanup, exactly one
@@ -1674,6 +1683,14 @@ start_wifi_network_sequence()
     # supplicant here (see recovery_owns_radio above).
     if recovery_owns_radio; then
         log wifi-client-suppressed-recovery-boot
+        return 0
+    fi
+    # A product activation may have brought the radio up with no client
+    # profile, which is the first-boot setup case: the setup access point and
+    # scan need wlan0, but there is no network to join yet.  Do not hand the
+    # supplicant an empty profile path.
+    if [ -z "$wifi_profile" ]; then
+        log wifi-client-suppressed-no-profile
         return 0
     fi
     WIFI_CONF="$wifi_profile" /sbin/libreecho-wifi start \

@@ -301,12 +301,23 @@ class EarlyControlPlaneContracts(unittest.TestCase):
 
     def test_wifi_profile_is_recorded_before_the_client_start(self) -> None:
         record = self.init.index("WIFI_PROFILE_STATE=/run/libreecho/wifi-client.conf")
-        guard = self.init.index("if recovery_owns_radio; then")
         client = self.init.index('WIFI_CONF="$wifi_profile" /sbin/libreecho-wifi start')
-        self.assertLess(record, guard)
         self.assertLess(record, client)
         self.assertIn(
             "printf '%s\\n' \"$wifi_profile\" > \"$WIFI_PROFILE_STATE\"", self.init)
+
+    def test_product_activation_runs_before_the_profile_gate(self) -> None:
+        # A first-boot product image stages no client profile yet; the product
+        # activation must run before the gate so wlan0 exists for setup.
+        activation = self.init.index("le_hook wireless-activate")
+        gate = self.init.index("log wifi-profile-absent\n")
+        client = self.init.index('WIFI_CONF="$wifi_profile" /sbin/libreecho-wifi start')
+        self.assertLess(activation, gate)
+        self.assertLess(activation, client)
+        # The shared WMT choreography still belongs to images without the hook.
+        self.assertLess(gate, self.init.index("/sbin/wmt_stock_compat --device"))
+        # A product activation with no profile never starts the client.
+        self.assertIn("log wifi-client-suppressed-no-profile", self.init)
 
     # ---------------------------------------- recovery-boot radio ordering
     def test_recovery_boot_waits_for_the_radio_before_networkd(self) -> None:
@@ -523,7 +534,8 @@ class _WorkerHarness(unittest.TestCase):
                    wlan0: bool = True, entry: str = "sequence",
                    wmt_fails: bool = False,
                    vendor_assets_ok: bool = True,
-                   hooks: dict | None = None) -> dict:
+                   hooks: dict | None = None,
+                   product_hook: bool = False) -> dict:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for directory in ("bin", "sbin", "dev", "etc/wifi", "run", "tmp",
@@ -543,6 +555,10 @@ class _WorkerHarness(unittest.TestCase):
             if recovery:
                 (root / "run/recovery-mode").write_text(
                     "libreecho-recovery-v1\n")
+            if product_hook:
+                (root / "hooks").mkdir()
+                (root / "hooks/wireless-activate").write_text(
+                    ': > "$SB/product-activated"\nreturn 0\n')
 
             # The fake BusyBox compresses the clock and stands in for the
             # process primitives the worker uses: sleep is a short real delay,
@@ -656,6 +672,7 @@ class _WorkerHarness(unittest.TestCase):
                                   if failed_marker.exists() else ""),
                 "profile_state": (profile_state.read_text().strip()
                                   if profile_state.exists() else ""),
+                "product_activated": (root / "product-activated").exists(),
             }
 
 
@@ -733,6 +750,24 @@ class RecoveryWorkerRadioPathTests(_WorkerHarness):
                          run["stdout"] + run["stderr"])
         self.assertIn("log:post-activate-rebind:bt0\n", run["stdout"])
         self.assertFalse(run["wmt_configured"])
+
+    def test_product_activation_precedes_a_missing_profile(self) -> None:
+        # A first-boot product image has no client profile yet: setup needs
+        # wlan0 for its access point and scan, so the product activation hook
+        # must run before the profile gate and only the client start is gated.
+        run = self.run_worker(recovery=False, packaged_profile=False,
+                              product_hook=True)
+        self.assertEqual(run["rc"], "worker_rc=0",
+                         run["stdout"] + run["stderr"])
+        self.assertIn("log:wifi-profile-absent-product-activation\n",
+                      run["stdout"])
+        self.assertNotIn("log:wifi-profile-absent\n", run["stdout"])
+        self.assertTrue(run["product_activated"])
+        # The shared WMT choreography belongs to images without the hook.
+        self.assertFalse(run["wmt_configured"])
+        self.assertTrue(run["wlan0_marker"])
+        self.assertFalse(run["client_started"])
+        self.assertEqual(run["profile_state"], "")
 
     def test_terminal_worker_failures_are_recorded_for_the_gate(self) -> None:
         # A failing WMT configure step is a terminal activation failure; the
