@@ -152,6 +152,11 @@ def make_elf32_arm() -> bytes:
     return bytes(header)
 
 
+def make_lidar_bootctl() -> bytes:
+    """Return a minimal ARM32 ELF carrying the Lidar /dev/mmcblk0p12 marker."""
+    return make_elf32_arm() + builder.LIDAR_BOOTCTL_MARKER
+
+
 def make_arm64_image(size: int = 0x2000) -> bytes:
     image = bytearray(size)
     struct.pack_into('<Q', image, 0x10, size)
@@ -223,7 +228,8 @@ def staged_overlay(directory: Path) -> tuple[list[tuple[str, int, bytes]],
     entries.append(('bin/busybox', stat.S_IFREG | 0o755, elf))
     entries.append(('lib/ld-musl-armhf.so.1', stat.S_IFREG | 0o755, elf))
     entries.append(('sbin/adbd', stat.S_IFREG | 0o750, elf))
-    entries.append(('usr/local/sbin/libreecho-bootctl', stat.S_IFREG | 0o755, elf))
+    entries.append(('usr/local/sbin/libreecho-bootctl', stat.S_IFREG | 0o755,
+                    make_lidar_bootctl()))
     entries.append(('usr/local/libexec/libreecho-update-verify',
                     stat.S_IFREG | 0o755, elf))
     entries.append(('etc/libreecho/ota-public-key.hex', stat.S_IFREG | 0o644,
@@ -448,7 +454,7 @@ def build_manifest(record: dict[str, object], ramdisk: bytes,
         'ota': {
             'board': 'lidar',
             'tools': {
-                'bootctl': {'sha256': elf_sha,
+                'bootctl': {'sha256': builder.sha256(make_lidar_bootctl()),
                             'path': '/usr/local/sbin/libreecho-bootctl'},
                 'verifier': {'sha256': elf_sha,
                              'path': '/usr/local/libexec/libreecho-update-verify'},
@@ -503,6 +509,7 @@ class LidarImageTests(unittest.TestCase):
         self.ramdisk = builder.compress_ramdisk(cpio)
         self.applets = [f'applet{i:03d}' for i in range(260)]
         self.elf_sha = builder.sha256(make_elf32_arm())
+        self.bootctl_sha = builder.sha256(make_lidar_bootctl())
         self.ota_key_sha = builder.sha256(b'a' * 64 + b'\n')
         self.kernel_path = self.directory / 'Image'
         self.kernel_path.write_bytes(self.kernel)
@@ -540,7 +547,7 @@ class LidarImageTests(unittest.TestCase):
         expected = {
             'busybox': self.elf_sha,
             'loader': self.elf_sha,
-            'bootctl': self.elf_sha,
+            'bootctl': self.bootctl_sha,
             'update_verifier': self.elf_sha,
             'ota_key': self.ota_key_sha,
             'image_profile': 'development',
@@ -893,15 +900,8 @@ class LidarImageTests(unittest.TestCase):
         # cannot read the import profile, so the Wi-Fi gate never runs.
         entries, overlay, symlinks = staged_overlay(self.directory)
         shared_importer = (SIBLING_OVERLAY / 'libreecho-vendor-import').read_bytes()
-        # The bootctl gate runs first; give this fixture the Lidar marker so
-        # the test reaches the importer contract, not the pre-existing fixture
-        # gap the rest of the suite pins.
-        bootctl = make_elf32_arm() + b'/dev/mmcblk0p12\x00'
-        bootctl_sha = builder.sha256(bootctl)
-        entries = [(name, mode, bootctl
-                    if name == 'usr/local/sbin/libreecho-bootctl'
-                    else shared_importer
-                    if name == builder.PRODUCT_IMPORTER_PATH else data)
+        entries = [(name, mode,
+                    shared_importer if name == builder.PRODUCT_IMPORTER_PATH else data)
                    for name, mode, data in entries]
         overlay['libreecho-vendor-import'] = {
             'sha256': builder.sha256(shared_importer),
@@ -910,16 +910,31 @@ class LidarImageTests(unittest.TestCase):
         boot, record = builder.build_image(self.kernel, self.dtb, ramdisk)
         manifest = build_manifest(record, ramdisk, symlinks, overlay,
                                   self.applets, self.elf_sha, self.ota_key_sha)
-        manifest['ota']['tools']['bootctl']['sha256'] = bootctl_sha
         manifest['wifi_firmware']['importer'] = {
             'path': '/' + builder.PRODUCT_IMPORTER_PATH,
             'sha256': builder.sha256(shared_importer),
             'size': len(shared_importer), 'mode': '0755'}
         manifest['output']['sha256'] = builder.sha256(boot)
         with self.assertRaises(verifier.VerifyError) as caught:
-            self.verify(boot, manifest, ramdisk=ramdisk,
-                        expected_extra={'bootctl': bootctl_sha})
+            self.verify(boot, manifest, ramdisk=ramdisk)
         self.assertIn('product vendor importer', str(caught.exception))
+
+    def test_verifier_rejects_bootctl_without_lidar_target(self):
+        entries, overlay, symlinks = staged_overlay(self.directory)
+        plain_bootctl = make_elf32_arm()
+        entries = [(name, mode,
+                    plain_bootctl if name == 'usr/local/sbin/libreecho-bootctl' else data)
+                   for name, mode, data in entries]
+        ramdisk = builder.compress_ramdisk(make_cpio(entries))
+        boot, record = builder.build_image(self.kernel, self.dtb, ramdisk)
+        manifest = build_manifest(record, ramdisk, symlinks, overlay,
+                                  self.applets, self.elf_sha, self.ota_key_sha)
+        manifest['ota']['tools']['bootctl']['sha256'] = self.elf_sha
+        manifest['output']['sha256'] = builder.sha256(boot)
+        with self.assertRaises(verifier.VerifyError) as caught:
+            self.verify(boot, manifest, ramdisk=ramdisk,
+                        expected_extra={'bootctl': self.elf_sha})
+        self.assertIn('LIBREECHO_TARGET_LIDAR', str(caught.exception))
 
     def test_verifier_rejects_a_parser_that_drops_the_target_slug(self):
         # An intact target file can still sit beside a loader that drops its
@@ -1163,7 +1178,7 @@ class LidarImageTests(unittest.TestCase):
         expected = {
             'busybox': self.elf_sha,
             'loader': self.elf_sha,
-            'bootctl': self.elf_sha,
+            'bootctl': self.bootctl_sha,
             'update_verifier': self.elf_sha,
             'ota_key': self.ota_key_sha,
             'image_profile': 'development',
