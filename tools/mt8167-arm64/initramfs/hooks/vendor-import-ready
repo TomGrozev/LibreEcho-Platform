@@ -1,0 +1,3 @@
+# The Lidar importer reads its own bounded MT7668 layout and needs none of the
+# MT8163 wmt helpers, so this hook satisfies the shared readiness gate.
+return 0

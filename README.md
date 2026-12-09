@@ -5,6 +5,13 @@ supported LibreEcho target: the Amazon Echo Gen 2 / MT8163 Radar Puffin
 platform. It is not the current Linux kernel source tree and it is not a
 complete product release by itself.
 
+A second development target, the Echo Plus 2nd Gen (`Lidar`, MediaTek
+MT8167), is in progress in the open. `tools/mt8167-arm64/` holds its image
+builder, verifier and DTB contract, and Lidar work lands on its own topic
+branches, stacked on the shared fix branches. This is not a support claim:
+it follows the same host, CI, image and hardware evidence rules as the MT8163
+target.
+
 ## What this repository owns
 
 This repository contains the public, release-relative pieces that make the

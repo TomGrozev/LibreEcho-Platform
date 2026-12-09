@@ -1,0 +1,24 @@
+# The WLAN patch download is complete once wlan0 exists, so it is safe to let
+# btmtksdio claim function 2 again if wireless-activate had to release it.  The
+# hooks run in separate subshells, so the released device arrives in a file
+# under /run, not in a shell variable.  The same call runs when wlan0 never
+# appears, so a failed activation still rebinds Bluetooth.
+LIDAR_SDIO_ROOT=${LIDAR_SDIO_ROOT:-/sys/bus/sdio}
+LIDAR_BT_REBIND_FILE=${LIDAR_BT_REBIND_FILE:-/run/libreecho/lidar-bt-rebind}
+
+lidar_radio_after_wlan0()
+{
+    lidar_bt_dev=$($BB cat "$LIDAR_BT_REBIND_FILE" 2>/dev/null)
+    [ -n "$lidar_bt_dev" ] || return 0
+    if printf '%s' "$lidar_bt_dev" > \
+            "$LIDAR_SDIO_ROOT/drivers/btmtksdio/bind" \
+            2>/tmp/wifi-lidar-bt-bind.log; then
+        log "lidar-bt-rebound-after-wlan:$lidar_bt_dev"
+    else
+        log wifi-lidar-bt-rebind-failed
+    fi
+    $BB rm -f "$LIDAR_BT_REBIND_FILE" 2>/dev/null
+    return 0
+}
+
+lidar_radio_after_wlan0

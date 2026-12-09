@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Amazon/MediaTek BCB control for the supported Biscuit boot layouts.
- * This tool never writes a boot image. It can write only misc: the BCB sector,
- * and (reboot-bootloader) the one-shot bootloader command at misc offset 0.
+ * This tool never writes a boot image. On the MT8163 chains it can write only
+ * misc: the BCB sector and (reboot-bootloader) the one-shot command at misc
+ * offset 0. On Lidar reboot-bootloader writes no partition at all: it asks the
+ * kernel for reboot mode "bootloader".
  */
 #define _FILE_OFFSET_BITS 64
 #include <errno.h>
@@ -12,8 +14,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef LIBREECHO_TARGET_LIDAR
+#include <sys/syscall.h>
+#endif
 #include <sys/types.h>
 #include <unistd.h>
+#ifdef LIBREECHO_TARGET_LIDAR
+#include <linux/reboot.h>
+#endif
 
 #define BCB_SECTOR_OFFSET 512
 #define BCB_IN_SECTOR 0x160
@@ -27,7 +35,7 @@ struct partition_contract {
     unsigned long sectors;
 };
 
-/* Two boot layouts are supported and a unit matches exactly one of them.
+/* Three boot layouts are supported and a unit matches exactly one of them.
  *
  * The legacy Amonet layout redirects LK's boot_a/boot_b reads to the _x stores
  * and keeps the Amonet header and tail payload in the large wrapper partitions,
@@ -36,6 +44,12 @@ struct partition_contract {
  *
  * Both name the same device node and the same reviewed sector count, and the BCB
  * this tool manipulates lives in misc either way. Only the names differ.
+ *
+ * The Lidar layout is the MT8167 GPT measured from the live unit. misc is 1024
+ * sectors rather than 1025 and p12 is a 65536-sector swdl partition where the
+ * MT8163 GPT has recovery, so a unit can only match one set. userdata keeps the
+ * size the live GPT reports, as on the MT8163 layouts: 9647071 sectors on the
+ * reviewed unit, 9974751 on a unit whose boot areas are 4 MiB.
  */
 static const struct partition_contract partitions_amonet[] = {
     {"/dev/mmcblk0p8", "/sys/class/block/mmcblk0p8", "misc", 1025},
@@ -54,6 +68,21 @@ static const struct partition_contract partitions_pinned[] = {
     {"/dev/mmcblk0p11", "/sys/class/block/mmcblk0p11", "boot_b", 32768},
     {"/dev/mmcblk0p16", "/sys/class/block/mmcblk0p16", "userdata", 2137088},
 };
+
+#ifdef LIBREECHO_TARGET_LIDAR
+static const struct partition_contract partitions_lidar[] = {
+    {"/dev/mmcblk0p8", "/sys/class/block/mmcblk0p8", "misc", 1024},
+    {"/dev/mmcblk0p9", "/sys/class/block/mmcblk0p9", "persist", 32768},
+    {"/dev/mmcblk0p10", "/sys/class/block/mmcblk0p10", "boot_a", 32768},
+    {"/dev/mmcblk0p11", "/sys/class/block/mmcblk0p11", "boot_b", 32768},
+    {"/dev/mmcblk0p12", "/sys/class/block/mmcblk0p12", "swdl", 65536},
+    /* userdata is the floor, as on the MT8163 layouts: partition_sectors_match
+     * accepts the size the live GPT reports (9647071 on the reviewed unit,
+     * 9974751 on a 4 MiB boot-area unit) anywhere from this floor up to the
+     * shared USERDATA_MAX_SECTORS bound. */
+    {"/dev/mmcblk0p16", "/sys/class/block/mmcblk0p16", "userdata", 2137088},
+};
+#endif
 
 #define CONTRACT_COUNT(set) (sizeof(set) / sizeof((set)[0]))
 
@@ -175,8 +204,8 @@ static int validate_set(const struct partition_contract *set, size_t count)
 }
 
 /* The legacy Amonet layout is validated first and unchanged, so a unit that has
- * always taken that path still does. Only a unit matching neither set fails, and
- * it fails exactly as before: with the legacy contract diagnostics. */
+ * always taken that path still does. Only a unit matching none of the sets fails,
+ * and it fails exactly as before: with the legacy contract diagnostics. */
 static int validate_layout(void)
 {
     contract_reporting = 0;
@@ -188,6 +217,12 @@ static int validate_layout(void)
         boot_layout = "pinned";
         return 0;
     }
+#ifdef LIBREECHO_TARGET_LIDAR
+    if (validate_set(partitions_lidar, CONTRACT_COUNT(partitions_lidar)) == 0) {
+        boot_layout = "lidar";
+        return 0;
+    }
+#endif
     contract_reporting = 1;
     (void)validate_set(partitions_amonet, CONTRACT_COUNT(partitions_amonet));
     return -1;
@@ -277,6 +312,16 @@ static void print_status(const uint8_t *bcb, int running_slot)
     printf("slot_b_priority=%u\nslot_b_tries=%u\nslot_b_success=%u\n",
            slot_priority(bcb, 1), slot_tries(bcb, 1), slot_success(bcb, 1));
     printf("boot_layout=%s\n", boot_layout);
+#ifdef LIBREECHO_TARGET_LIDAR
+    if (!strcmp(boot_layout, "lidar")) {
+        /* The MT8167 GPT has no Amonet wrapper partitions, and the two Lidar
+         * slots are separate executable stores. */
+        printf("boot_store_mode=slotted\n");
+        printf("slot_a_image=/dev/mmcblk0p10\n");
+        printf("slot_b_image=/dev/mmcblk0p11\n");
+        printf("wrapper_a=-\nwrapper_b=-\n");
+    } else
+#endif
     if (!strcmp(boot_layout, "pinned")) {
         /* Measured on the pinned chain (issue #231): LK always loads boot_a and
          * the BCB only chooses the slot suffix it reports and the tries
@@ -411,6 +456,22 @@ static int misc_command_replaceable(const uint8_t *command)
     return 1;
 }
 
+#ifdef LIBREECHO_TARGET_LIDAR
+/* Lidar enters fastboot when bit 2 of the TOPRGU NONRST2 register (0x10007024)
+ * survives a watchdog reset. The kernel exposes that single register as the
+ * `bootloader` reboot mode through syscon-reboot-mode, so userspace only names
+ * the mode: no misc command, no expdb, no partition write. A successful reboot
+ * does not return; if the call does return, the mode was not armed. */
+static int request_bootloader_mode(void)
+{
+    sync();
+    (void)syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+                  LINUX_REBOOT_CMD_RESTART2, "bootloader");
+    fprintf(stderr, "ERROR: RESTART2 bootloader request returned\n");
+    return -1;
+}
+#endif
+
 static int request_bootloader(void)
 {
     uint8_t sector[SECTOR_SIZE], verify[SECTOR_SIZE];
@@ -418,6 +479,10 @@ static int request_bootloader(void)
     int fd;
     ssize_t length;
 
+#ifdef LIBREECHO_TARGET_LIDAR
+    if (!strcmp(boot_layout, "lidar"))
+        return request_bootloader_mode();
+#endif
     if (strcmp(boot_layout, "pinned")) {
         fprintf(stderr, "ERROR: restart to fastboot needs the pinned Kaeru chain\n");
         return -1;
@@ -463,6 +528,17 @@ static void usage(const char *program)
             "reboot-bootloader\n", program);
 }
 
+#ifdef LIBREECHO_TARGET_LIDAR
+/* Lidar asks the kernel for a reboot mode and touches no partition, so it needs
+ * neither the BCB read nor the BCB validity check. The MT8163 paths still read,
+ * validate and rewrite the BCB exactly as before. */
+static int lidar_layout(void)
+{
+    contract_reporting = 0;
+    return validate_set(partitions_lidar, CONTRACT_COUNT(partitions_lidar)) == 0;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     uint8_t sector[SECTOR_SIZE];
@@ -470,6 +546,12 @@ int main(int argc, char **argv)
     int slot;
     int running_slot = -1;
 
+#ifdef LIBREECHO_TARGET_LIDAR
+    if (argc == 2 && !strcmp(argv[1], "reboot-bootloader") && lidar_layout()) {
+        boot_layout = "lidar";
+        return request_bootloader() ? 1 : 0;
+    }
+#endif
     if (validate_layout() || read_sector(sector)) {
         fprintf(stderr, "ERROR: cannot validate/read Biscuit boot control\n");
         return 1;

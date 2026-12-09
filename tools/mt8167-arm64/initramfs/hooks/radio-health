@@ -1,0 +1,10 @@
+# The Lidar Wi-Fi radio is part of the recovery plane: without wlan0 the slot
+# has no management transport even though adb over USB and the local web plane
+# look healthy.  Only the interface is required, not an association, so a
+# router outage cannot roll a good slot back.  Unhealthy is 2; 1 is reserved for
+# "this image has no such hook".
+if [ ! -e /sys/class/net/wlan0 ]; then
+    log wifi-radio-absent
+    return 2
+fi
+return 0

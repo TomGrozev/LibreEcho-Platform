@@ -118,6 +118,11 @@ PROFILE_SUMMARY = (
     " speaker_profile.biscuit_chain, speaker_profile.codec_flat,"
     " speaker_profile.hp_driver_gain, (double)speaker_profile.pre_gain,"
     " (double)speaker_profile.bass_makeup_db")
+# Without LIBREECHO_TARGET_LIDAR the Lidar chain is an unknown value: the
+# whole profile must be rejected and the Radar defaults kept.
+LIDAR_UNKNOWN_PROFILE = (
+    "schema=1\ntarget_id=lidar\nspeaker_chain=lidar\ncodec_profile=Flat\n"
+    "hp_driver_gain=6\npre_gain_db=0.00\nbass_makeup_db=0.00\n")
 
 
 def profile_struct(text: str) -> str:
@@ -273,6 +278,8 @@ def check_biscuit_selection(text: str) -> None:
                                         .replace("codec_profile=Radar", "codec_profile=Flat")
                                         .replace("gain=6", "gain=0"), None, None, None),
                                        "chain=0 flat=1 gain=0 pre=1.000 bass=0.00"),
+        # The shared engine has no Lidar chain: reject the profile as unknown.
+        "lidar_rejected": ((LIDAR_UNKNOWN_PROFILE, None, None, None), RADAR_DEFAULT),
     }
     run_profile_cases(build_profile_harness(text), cases)
 
