@@ -78,6 +78,15 @@ le_hook()
     ( . "$le_hook_file" )
 }
 
+# True only when a radio-health hook exists and reports the radio unusable.
+# An absent hook is the shared default (no product health gate), not a failure.
+radio_health_failed()
+{
+    le_hook radio-health
+    rh_rc=$?
+    [ "$rh_rc" -ne 0 ] && [ "$rh_rc" -ne 1 ]
+}
+
 # Service profile is immutable image policy, never userdata policy.  Missing or
 # invalid content falls back to the bounded diagnostic graph.
 SERVICE_PROFILE_VALUE=$($BB cat /etc/libreecho/service-profile 2>/dev/null)
@@ -3614,6 +3623,15 @@ ota_health_confirm_worker()
                 # resolved must never become permanent, whatever the rest of
                 # the recovery plane reports.
                 last_check=target-identity
+                probe_ok=0
+            elif radio_health_failed; then
+                # A product whose Wi-Fi radio is part of the recovery plane
+                # reports it here: without the interface the slot has no
+                # management transport even though adb over USB and the local
+                # web plane look healthy. Only the radio is required, not an
+                # association, so a router outage cannot roll a good slot
+                # back; this gate ignores HEALTH_STRICT_SERVICES.
+                last_check=wifi-radio
                 probe_ok=0
             elif ! $BB grep -q ' /data ' /proc/mounts 2>/dev/null; then
                 last_check=data-mount

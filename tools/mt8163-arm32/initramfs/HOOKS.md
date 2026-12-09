@@ -31,6 +31,10 @@ directory.  Images that stage none keep the shared defaults.
 | `wireless-post-activate` | `start_wifi_network_sequence`, after wlan0 exists | Resume a wireless function the activation hook released. |
 | `wifi-profile-repair` | `libreecho-wifi start` | Add a roaming parameter to a client profile written before that parameter existed. |
 | `vendor-import-ready` | `libreecho-init` vendor gate | Skip the MT8163 wmt-helper requirement for an importer that stages its own firmware layout. |
+| `radio-health` | `ota-health` probe loop | A non-zero, non-1 status means the radio is unusable, so the slot is not confirmed. |
+
+`radio-health` is wrapped by `radio_health_failed()` so an absent hook leaves
+the shared gate skipped.
 
 Adding a hook name also means adding it to the image builder's hook-name
 tuple; the builder refuses a hook directory whose names differ, and stages
