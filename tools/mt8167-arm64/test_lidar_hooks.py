@@ -324,7 +324,7 @@ class LidarWorkerRadioPathTests(unittest.TestCase):
             stub(root / "bin/busybox",
                  "#!/bin/sh\napplet=$1\nshift\n"
                  "case \"$applet\" in\n"
-                 "    sleep) exit 0 ;;\n"
+                 "    sleep) \"$(command -v sleep)\" 0.05 ;;\n"
                  "    pidof) [ -f \"$FAKE_PIDFILE\" ] || exit 1; cat \"$FAKE_PIDFILE\"; exit 0 ;;\n"
                  "    kill) if [ \"$1\" = \"-0\" ]; then [ -f \"$FAKE_PIDFILE\" ] || exit 1; fi; exit 0 ;;\n"
                  "    timeout) shift; exec \"$@\" ;;\n"

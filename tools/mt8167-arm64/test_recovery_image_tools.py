@@ -942,8 +942,11 @@ class LidarImageTests(unittest.TestCase):
         original = (SIBLING_OVERLAY / 'libreecho-init').read_bytes()
         broken = original.replace(
             b'TARGET_SLUG=$($BB sed -n \'s/^release_slug=//p\' "$target_file")\n',
-            b'TARGET_SLUG=\n')
+            b'TARGET_SLUG=\n').replace(
+            b'        lidar) default_slug=lidar ;;',
+            b'        lidar) default_slug= ;;')
         self.assertNotEqual(broken, original)
+        self.assertNotIn(b'default_slug=lidar', broken)
         entries, overlay, symlinks = staged_overlay(self.directory)
         entries = [(name, mode, broken if name == 'init' else data)
                    for name, mode, data in entries]
