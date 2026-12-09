@@ -877,6 +877,11 @@ def validate_ui(entries: dict[str, Entry], manifest: dict[str, object],
 
     if expected_commit is None or expected_diff_sha256 is None:
         fail("UI source identities are incomplete")
+    # validate_target_identity has already tied the manifest board to the CLI
+    # target. Only the Lidar UI records a target; any other image must not.
+    target = manifest.get("board")
+    if not isinstance(target, str) or not target:
+        fail("UI target identity is missing")
     expected_policy = {
         "enabled": True,
         "activation": "automatic-after-loopback",
@@ -886,6 +891,10 @@ def validate_ui(entries: dict[str, Entry], manifest: dict[str, object],
         "diff_sha256": expected_diff_sha256,
         "manifest_sha256": expected_manifest_sha256,
     }
+    if target == "lidar":
+        expected_policy["target"] = target
+    elif "target" in ui:
+        fail("UI policy records a target for a non-Lidar image")
     for key, value in expected_policy.items():
         if ui.get(key) != value:
             fail(f"UI policy changed for {key}: {ui.get(key)!r}")

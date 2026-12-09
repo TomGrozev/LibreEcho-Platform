@@ -2178,7 +2178,8 @@ class PolicyTests(unittest.TestCase):
                     "manifest_sha256": "c" * 64, "files": {name: {} for name in names},
                 }
                 with self.assertRaisesRegex(SystemExit, "UI file set changed"):
-                    verifier.validate_ui(entries, {"ui": ui}, "c" * 64, "a" * 40, "b" * 64)
+                    verifier.validate_ui(entries, {"board": "radar_puffin", "ui": ui},
+                                         "c" * 64, "a" * 40, "b" * 64)
 
     def test_ui_bundle_startup_contract_is_fail_closed(self) -> None:
         valid_led = "\n".join((
@@ -5216,7 +5217,10 @@ class EsphomeShippingTests(unittest.TestCase):
             self.assertIn("usr/local/sbin/libreecho-esphomed", verifier.UI_FIXED_NAMES)
             self.assertIn("usr/local/sbin/libreecho-watchdogd", verifier.UI_FIXED_NAMES)
             names = verifier.UI_FIXED_NAMES | {"usr/local/share/libreecho/web/index.html"}
-            lines = ["schema=1", "source_commit=" + "a"*40, "source_diff_sha256=" + "b"*64]
+            # Radar and biscuit bundles carry no target line: today's bundle,
+            # byte-identical to release/0.15.0, stages and verifies unchanged.
+            lines = ["schema=1", "source_commit=" + "a"*40,
+                     "source_diff_sha256=" + "b"*64]
             for name in sorted(names - {"usr/local/share/libreecho/ui-manifest.txt"}):
                 relative = name.removeprefix("usr/local/")
                 path = bundle / relative
@@ -5227,10 +5231,11 @@ class EsphomeShippingTests(unittest.TestCase):
                 lines.append(f"file={relative} sha256={hashlib.sha256(content).hexdigest()}")
             ui_manifest = bundle / "share/libreecho/ui-manifest.txt"
             ui_manifest.write_text("\n".join(lines) + "\n")
+            original_manifest = ui_manifest.read_text()
             # Startup behavior and real ELF ABI checks have their own gates.
             # Here only external readelf/startup are stubbed: the real staging
             # inventory, mode/hash records and independent ELF parser execute.
-            manifest = {}
+            manifest = {"board": "radar_puffin"}
             with mock.patch.object(builder, "validate_ui_startup_contract"), \
                  mock.patch.object(builder, "require_elf_contract", return_value={}):
                 builder.add_ui_bundle(stage, bundle, source, "a"*40, "b"*64, manifest)
@@ -5240,6 +5245,77 @@ class EsphomeShippingTests(unittest.TestCase):
             self.assertEqual(set(entries), names)
             digest = hashlib.sha256(ui_manifest.read_bytes()).hexdigest()
             self.assertTrue(verifier.validate_ui(entries, manifest, digest, "a"*40, "b"*64))
+            self.assertNotIn("target", manifest["ui"])
+
+            # Only the Lidar image binds a UI target. A bundle that names a
+            # target must not stage for a Radar image, even when its commit and
+            # diff pins match.
+            ui_manifest.write_text(original_manifest.replace(
+                "schema=1\n", "schema=1\ntarget=lidar\n", 1))
+            with mock.patch.object(builder, "validate_ui_startup_contract"), \
+                 mock.patch.object(builder, "require_elf_contract", return_value={}):
+                with self.assertRaisesRegex(SystemExit, "only the Lidar image binds one"):
+                    builder.add_ui_bundle(root / "radar-reject", bundle, source,
+                                          "a"*40, "b"*64, {"board": "radar_puffin"})
+            with self.assertRaisesRegex(SystemExit, "non-Lidar image"):
+                verifier.validate_ui(entries, {"board": "radar_puffin",
+                                               "ui": {**manifest["ui"], "target": "lidar"}},
+                                     digest, "a"*40, "b"*64)
+
+            # A Lidar image must refuse a bundle built for another target, even
+            # when commit and diff match: the target is part of the identity.
+            ui_manifest.write_text(original_manifest.replace(
+                "schema=1\n", "schema=1\ntarget=radar_puffin\n", 1))
+            with mock.patch.object(builder, "validate_ui_startup_contract"), \
+                 mock.patch.object(builder, "require_elf_contract", return_value={}):
+                with self.assertRaisesRegex(SystemExit, "does not match image target"):
+                    builder.add_ui_bundle(root / "cross-stage", bundle, source,
+                                          "a"*40, "b"*64, {"board": "lidar"})
+
+            # A bundle built for the Lidar image stages and verifies for it.
+            ui_manifest.write_text(original_manifest.replace(
+                "schema=1\n", "schema=1\ntarget=lidar\n", 1))
+            lidar_manifest = {"board": "lidar"}
+            with mock.patch.object(builder, "validate_ui_startup_contract"), \
+                 mock.patch.object(builder, "require_elf_contract", return_value={}):
+                builder.add_ui_bundle(root / "lidar-stage", bundle, source,
+                                      "a"*40, "b"*64, lidar_manifest)
+            lidar_stage = root / "lidar-stage"
+            lidar_entries = {path.relative_to(lidar_stage).as_posix(): verifier.Entry(
+                path.relative_to(lidar_stage).as_posix(), path.stat().st_mode,
+                0, 0, 0, path.read_bytes())
+                for path in lidar_stage.rglob("*") if path.is_file()}
+            lidar_digest = hashlib.sha256(ui_manifest.read_bytes()).hexdigest()
+            self.assertTrue(verifier.validate_ui(
+                lidar_entries, lidar_manifest, lidar_digest, "a"*40, "b"*64))
+            self.assertEqual(lidar_manifest["ui"]["target"], "lidar")
+
+            # The Lidar bundle fails closed on a missing or malformed target.
+            for broken, message in (
+                    (original_manifest, "does not record its target"),
+                    (original_manifest.replace("schema=1\n", "schema=1\ntarget=lidar puffin\n", 1),
+                     "malformed UI file manifest target")):
+                with self.subTest(bundle_manifest=message):
+                    ui_manifest.write_text(broken)
+                    with mock.patch.object(builder, "validate_ui_startup_contract"), \
+                         mock.patch.object(builder, "require_elf_contract", return_value={}):
+                        with self.assertRaisesRegex(SystemExit, message):
+                            builder.add_ui_bundle(root / "cross-stage", bundle, source,
+                                                  "a"*40, "b"*64, {"board": "lidar"})
+            ui_manifest.write_text(original_manifest)
+
+            # The packaged Lidar image must reject a UI recorded for another
+            # target, and a UI manifest that carries no target identity at all.
+            ui_lidar = {**lidar_manifest["ui"]}
+            with self.assertRaisesRegex(SystemExit, "UI target identity is missing"):
+                verifier.validate_ui(lidar_entries, {"ui": ui_lidar},
+                                     lidar_digest, "a"*40, "b"*64)
+            without_target = {
+                "board": "lidar",
+                "ui": {key: value for key, value in ui_lidar.items() if key != "target"},
+            }
+            with self.assertRaisesRegex(SystemExit, "UI policy changed for target"):
+                verifier.validate_ui(lidar_entries, without_target, lidar_digest, "a"*40, "b"*64)
             for missing in ("usr/local/sbin/libreecho-esphomed",
                             "etc/init.d/libreecho-esphomed.init",
                             "usr/local/sbin/libreecho-watchdogd",
@@ -5312,7 +5388,7 @@ class EsphomeShippingTests(unittest.TestCase):
                     " sha256=" + hashlib.sha256(path.read_bytes()).hexdigest() + "\n")
                 with self.assertRaisesRegex(SystemExit, "UI bundle.*(unexpected|forbidden)"):
                     builder.add_ui_bundle(root / "stage", bundle, source,
-                                          "a"*40, "b"*64, {})
+                                          "a"*40, "b"*64, {"board": "radar_puffin"})
 
     def test_verifier_rejects_renamed_wyoming_discovery_record(self) -> None:
         name = "usr/local/lib/libreecho-mdns/root/etc/avahi/services/legacy.service"
