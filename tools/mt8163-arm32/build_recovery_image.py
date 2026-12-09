@@ -61,7 +61,7 @@ EVT_PADDED_SIZE = 0x10000
 ZIMAGE_MAGIC = 0x016F2818
 
 STOCK_EVT_SHA256 = "f44630ba28f503dd7503bc7cffa2ee96a319acf2f58f1456bb6f5ff23d57dee1"
-RECOVERY_INIT_SHA256 = "d1bf0e1ec84ad5d5302899f0dccbbb20a8d8dc55af88f9a9e406b0117e972217"
+RECOVERY_INIT_SHA256 = "08bb5058e9c9ce43868bd4015383c2e81e0458486eeed28a93f16dd2d039ebf3"
 BOOT_ENVELOPE_SHA256 = "e83e11b9ef8338cf3262144870790d2b005df16baf4d119849658943e64bbf7a"
 PROVEN_ZIMAGE_SHA256 = "4e144959eb0ffaee91b37d05a0f871863a74f4abb1bad0474c2fec358d5176a6"
 PROVEN_SYSTEM_MAP_SHA256 = "527292112edd28e8facf2998eefe2224b08a05b193efc73634cd998e9113ba95"
@@ -1420,6 +1420,29 @@ def add_ui_bundle(stage: Path, bundle: Path, source: Path,
     if f"source_diff_sha256={expected_diff_sha256}" not in manifest_lines:
         raise SystemExit("ERROR: UI source diff identity does not match the requested pin")
 
+    # A matching source pin is not enough: the UI compiles per-target adapters,
+    # so a bundle for another board would ship the wrong ones.
+    image_target = manifest.get("board")
+    if not isinstance(image_target, str) or not image_target:
+        raise SystemExit("ERROR: UI bundle target is unknown: image board is unset")
+    target_lines = [line for line in manifest_lines if line.startswith("target=")]
+    # Only the Lidar UI is built from per-target sources, so only its bundle
+    # binds a target. Radar and biscuit bundles carry no target line and are
+    # byte-identical to the release/0.15.0 bundle.
+    if image_target == "lidar":
+        if not target_lines:
+            raise SystemExit("ERROR: UI file manifest does not record its target")
+        if len(target_lines) != 1 or not re.fullmatch(r"target=[A-Za-z0-9_.-]+", target_lines[0]):
+            raise SystemExit(f"ERROR: malformed UI file manifest target: {target_lines!r}")
+        bundle_target = target_lines[0][len("target="):]
+        if bundle_target != image_target:
+            raise SystemExit(
+                f"ERROR: UI bundle target {bundle_target!r} does not match image target "
+                f"{image_target!r}"
+            )
+    elif target_lines:
+        raise SystemExit("ERROR: UI bundle records a target; only the Lidar image binds one")
+
     bundled_files: dict[str, str] = {}
     for line in manifest_lines:
         if not line.startswith("file="):
@@ -1555,6 +1578,7 @@ def add_ui_bundle(stage: Path, bundle: Path, source: Path,
         "autostart": True,
         "hardware_ownership": "existing-control-plane",
         "source": str(source.resolve()),
+        **({"target": image_target} if image_target == "lidar" else {}),
         "commit": expected_commit,
         "diff_sha256": expected_diff_sha256,
         "manifest_sha256": sha256(manifest_data),

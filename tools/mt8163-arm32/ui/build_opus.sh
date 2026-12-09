@@ -298,6 +298,17 @@ common_cflags="-Os -fno-asynchronous-unwind-tables -fno-unwind-tables"
 common_cflags+=" -ffile-prefix-map=$work=/usr/src/libreecho-opus"
 common_cflags+=" -fdebug-prefix-map=$work=/usr/src/libreecho-opus"
 common_cflags+=" -fmacro-prefix-map=$work=/usr/src/libreecho-opus"
+# A cross staged as a rootfs mirror lives at <root>/usr/bin. Its glibc
+# development linker scripts name /usr/arm-linux-gnueabihf absolutely, so
+# autoconf's dynamic "C compiler can create executables" probe only resolves
+# inside the staged root when --sysroot names it. A system-wide cross under
+# /usr/bin has no root to name and keeps its default sysroot.
+if [[ "$CCI" == */usr/bin/* ]]; then
+  cross_root=${CCI%/usr/bin/*}
+  if [[ -n "$cross_root" ]]; then
+    common_cflags+=" --sysroot=$cross_root"
+  fi
+fi
 configure_args=(--disable-shared --enable-static --disable-dependency-tracking)
 [[ -n "$HOST" ]] && configure_args+=(--host="$HOST")
 

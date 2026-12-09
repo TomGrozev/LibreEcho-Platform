@@ -17,6 +17,25 @@ class WebStatusTests(FailurePolicyTests):
         self.assertLess(source.index('ota_v3_health.py'), source.index('"$MAKE_BIN" -C "$UI_SOURCE" clean'))
         self.assertIn('ui_ota_adapter_sha256', source)
 
+    def test_ui_build_selects_the_image_target(self):
+        # Only the Lidar image selects per-target UI sources, and only with
+        # UI#606 (Makefile TARGET becomes the product selector). On the
+        # release/0.15.0 UI, TARGET names the web binary, so every other target
+        # keeps today's exact make invocation.
+        source = (TOOLS / 'ui/build_ui_bundle.sh').read_text()
+        self.assertIn('UI_TARGET=${LIBREECHO_TARGET:-radar_puffin}', source)
+        self.assertIn('if [[ "$UI_TARGET" == lidar ]]; then', source)
+        self.assertIn('UI_MAKE_TARGET=(TARGET="$UI_TARGET")', source)
+        self.assertNotIn('    TARGET="$UI_TARGET" \\\n', source)
+        self.assertEqual(source.count('${UI_MAKE_TARGET[@]+"${UI_MAKE_TARGET[@]}"}'), 2)
+        release = source[source.index('"$MAKE_BIN" -C "$UI_SOURCE" \\\n    CROSS_COMPILE'):]
+        self.assertLess(release.index('UI_MAKE_TARGET'), release.index('    release\n'))
+        # The bundle manifest records a target only for Lidar, so radar and
+        # biscuit bundles stay byte-identical to release/0.15.0.
+        self.assertIn("printf 'target=%s\\n' \"$UI_TARGET\"", source)
+        self.assertLess(source.index('if [[ "$UI_TARGET" == lidar ]]; then\n        printf'),
+                        source.index("printf 'target=%s"))
+
     def test_manifest_source_identity_is_the_callers_unmodified_checkout(self):
         # Product pins source_diff_sha256 to the hash of the checkout it passed
         # in (build_recovery_image --expected-ui-diff-sha256). The OTA health

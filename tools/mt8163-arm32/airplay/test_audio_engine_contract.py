@@ -243,33 +243,6 @@ def check_biscuit_selection(text: str) -> None:
             raise SystemExit(f"biscuit_speaker_dsp.h must not reference vendor tuning: {vendor}")
 
     # Behaviour: compile the real profile code out of audio_engine.c.
-    struct = text[text.index("struct speaker_profile {"):]
-    struct = struct[:struct.index("};\n", struct.index("static struct speaker_profile")) + 3]
-    harness = (
-        "#define _GNU_SOURCE\n#include <errno.h>\n#include <fcntl.h>\n#include <math.h>\n"
-        "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n"
-        "struct biscuit_dsp { int unused; };\n"
-        + struct
-        + "#undef AUDIO_PROFILE_FILE\n#undef AUDIO_PROFILE_FILE_HOST\n"
-          "#undef IMAGE_TARGET_FILE\n#undef IMAGE_TARGET_FILE_HOST\n"
-          "static const char *AUDIO_PROFILE_FILE, *AUDIO_PROFILE_FILE_HOST,"
-          " *IMAGE_TARGET_FILE, *IMAGE_TARGET_FILE_HOST;\n"
-          "static struct biscuit_dsp biscuit_storage;\nstatic struct biscuit_dsp *biscuit_chain;\n"
-        + extract(text, "static int read_small_file(")
-        + extract(text, "static int image_target_is_biscuit(")
-        + extract(text, "static int parse_db(")
-        + extract(text, "static int load_audio_profile(")
-        + extract(text, "static void select_speaker_profile(")
-        + "int main(int argc, char **argv) { (void)argc;\n"
-          " AUDIO_PROFILE_FILE = argv[1]; AUDIO_PROFILE_FILE_HOST = argv[2];\n"
-          " IMAGE_TARGET_FILE = argv[3]; IMAGE_TARGET_FILE_HOST = argv[4];\n"
-          " select_speaker_profile();\n"
-          " if ((biscuit_chain != NULL) != speaker_profile.biscuit_chain) return 2;\n"
-          " return printf(\"chain=%d flat=%d gain=%d pre=%.3f bass=%.2f\","
-          " speaker_profile.biscuit_chain, speaker_profile.codec_flat,"
-          " speaker_profile.hp_driver_gain, (double)speaker_profile.pre_gain,"
-          " (double)speaker_profile.bass_makeup_db) < 0; }\n"
-    )
     dot = "chain=1 flat=1 gain=6 pre=1.995 bass=2.50"
     legacy_dot = "chain=1 flat=1 gain=6 pre=1.000 bass=0.00"
     biscuit_id = "target_id=biscuit\nrelease_slug=biscuit\nhw_profile=biscuit@0\n"
@@ -308,40 +281,7 @@ def check_biscuit_selection(text: str) -> None:
         # The shared engine has no Lidar chain: reject the profile as unknown.
         "lidar_rejected": ((LIDAR_UNKNOWN_PROFILE, None, None, None), RADAR_DEFAULT),
     }
-    with tempfile.TemporaryDirectory(prefix="libreecho-audio-profile.") as work:
-        work_path = Path(work)
-        src = work_path / "select.c"
-        exe = work_path / "select"
-        src.write_text(harness, encoding="utf-8")
-        subprocess.run(["cc", "-std=c99", "-Wall", "-Wextra", "-Werror", str(src), "-lm", "-o", str(exe)],
-                       check=True, timeout=60)
-
-        def run(paths):
-            return subprocess.run([str(exe), *map(str, paths)], capture_output=True,
-                                  text=True, check=True, timeout=10).stdout
-
-        for name, (files, want) in cases.items():
-            case = work_path / name
-            case.mkdir()
-            paths = []
-            for index, content in enumerate(files):
-                path = case / f"f{index}"
-                if content is not None:
-                    path.write_text(content, encoding="utf-8")
-                paths.append(path)
-            got = run(paths)
-            if got != want:
-                raise SystemExit(f"speaker profile case {name}: got {got}, want {want}")
-        link_case = work_path / "symlink"
-        link_case.mkdir()
-        (link_case / "real").write_text(DOT_PROFILE, encoding="utf-8")
-        (link_case / "link").symlink_to(link_case / "real")
-        if run([link_case / "link", link_case / "none", link_case / "none", link_case / "none"]) != RADAR_DEFAULT:
-            raise SystemExit("speaker profile must not follow a symlinked profile")
-        # A present-but-unreadable profile is final, never a fallthrough.
-        (link_case / "id").write_text("target_id=biscuit\n", encoding="utf-8")
-        if run([work_path, link_case / "none", link_case / "id", link_case / "none"]) != RADAR_DEFAULT:
-            raise SystemExit("an unreadable profile path must not fall through to identity")
+    run_profile_cases(build_profile_harness(text), cases)
 
 
 if __name__ == "__main__":

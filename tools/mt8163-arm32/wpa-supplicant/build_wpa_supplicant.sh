@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  printf '%s\n' 'usage: build_wpa_supplicant.sh --archive FILE --libnl-archive FILE --output DIR --cc COMPILER --sysroot DIR --kernel-headers DIR'
+  printf '%s\n' 'usage: build_wpa_supplicant.sh --archive FILE --libnl-archive FILE --output DIR --cc COMPILER --sysroot DIR --kernel-headers DIR [--config FILE]'
 }
 
 ARCHIVE=
@@ -11,6 +11,7 @@ OUTPUT=
 CC=
 SYSROOT=
 KERNEL_HEADERS=
+CONFIG=
 while (($#)); do
   case "$1" in
     --archive) shift; (($#)) || { usage >&2; exit 2; }; ARCHIVE=$1 ;;
@@ -19,6 +20,7 @@ while (($#)); do
     --cc) shift; (($#)) || { usage >&2; exit 2; }; CC=$1 ;;
     --sysroot) shift; (($#)) || { usage >&2; exit 2; }; SYSROOT=$1 ;;
     --kernel-headers) shift; (($#)) || { usage >&2; exit 2; }; KERNEL_HEADERS=$1 ;;
+    --config) shift; (($#)) || { usage >&2; exit 2; }; CONFIG=$1 ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'ERROR: unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
   esac
@@ -45,7 +47,22 @@ done
 [[ -x "$CC" ]] || { printf 'ERROR: cross compiler is unavailable\n' >&2; exit 1; }
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
-CONFIG="$SCRIPT_DIR/wpa_supplicant-2.10.config"
+if [[ -z "$CONFIG" ]]; then
+  CONFIG="$SCRIPT_DIR/wpa_supplicant-2.10.config"
+fi
+[[ -f "$CONFIG" && ! -L "$CONFIG" ]] || {
+  printf 'ERROR: wpa_supplicant config is unavailable\n' >&2
+  exit 1
+}
+config_path=$(cd -- "$(dirname -- "$CONFIG")" && pwd -P)/$(basename -- "$CONFIG")
+repo_root=$(cd -- "$SCRIPT_DIR/../../.." && pwd -P)
+case "$config_path" in
+  "$repo_root"/*) CONFIG_PATH=${config_path#"$repo_root"/} ;;
+  *)
+    printf 'ERROR: wpa_supplicant config is outside the repository: %s\n' "$CONFIG" >&2
+    exit 1
+    ;;
+esac
 LOCK="$SCRIPT_DIR/SOURCE.lock"
 readarray -t expected_hashes < <(python3 - "$LOCK" <<'PY'
 import json, sys
@@ -194,15 +211,15 @@ for path in sorted(root.rglob("*")):
 print(digest.hexdigest())
 PY
 )
-python3 - "$OUTPUT/wpa-supplicant-source.json" "$binary_sha" "$binary_size" "$config_sha" "$compiler" "$kernel_uapi_sha" "$libnl_actual" <<'PY'
+python3 - "$OUTPUT/wpa-supplicant-source.json" "$binary_sha" "$binary_size" "$config_sha" "$compiler" "$kernel_uapi_sha" "$libnl_actual" "$CONFIG_PATH" <<'PY'
 import json, pathlib, sys
-out, binary_sha, binary_size, config_sha, compiler, kernel_uapi_sha, libnl_sha = sys.argv[1:]
+out, binary_sha, binary_size, config_sha, compiler, kernel_uapi_sha, libnl_sha, config_path = sys.argv[1:]
 pathlib.Path(out).write_text(json.dumps({
     "binary_sha256": binary_sha,
     "binary_size": int(binary_size),
     "build_epoch": 0,
     "compiler": compiler,
-    "config_path": "tools/mt8163-arm32/wpa-supplicant/wpa_supplicant-2.10.config",
+    "config_path": config_path,
     "config_sha256": config_sha,
     "crypto": "internal",
     "drivers": ["nl80211", "wext"],

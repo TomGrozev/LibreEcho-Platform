@@ -4,7 +4,7 @@
   "audio_volume": 26,
   "bluetooth_local_name": "MTK MT8163 #1",
   "device_hardware_revision": "MediaTek mt8163",
-  "device_kernel": "6.1.178",
+  "device_kernel": "6.18.65",
   "device_model": "MT8163",
   "device_serial": "DEV-EMULATOR-0001",
   "led_boot_b": 255,

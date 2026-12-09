@@ -62,7 +62,7 @@ WIRELESS_TOOLS_VERSION = "30~pre9"
 WIRELESS_TOOLS_SOURCE_SHA256 = "abd9c5c98abf1fdd11892ac2f8a56737544fe101e1be27c6241a564948f34c63"
 WIRELESS_TOOLS_SOURCE_URL = "https://archive.ubuntu.com/ubuntu/pool/main/w/wireless-tools/wireless-tools_30~pre9.orig.tar.gz"
 
-INIT_SHA256 = "d1bf0e1ec84ad5d5302899f0dccbbb20a8d8dc55af88f9a9e406b0117e972217"
+INIT_SHA256 = "08bb5058e9c9ce43868bd4015383c2e81e0458486eeed28a93f16dd2d039ebf3"
 BOOT_ENVELOPE_SHA256 = "e83e11b9ef8338cf3262144870790d2b005df16baf4d119849658943e64bbf7a"
 OVERLAY_FILES = {
     "default.prop": 0o644,
@@ -877,6 +877,11 @@ def validate_ui(entries: dict[str, Entry], manifest: dict[str, object],
 
     if expected_commit is None or expected_diff_sha256 is None:
         fail("UI source identities are incomplete")
+    # validate_target_identity has already tied the manifest board to the CLI
+    # target. Only the Lidar UI records a target; any other image must not.
+    target = manifest.get("board")
+    if not isinstance(target, str) or not target:
+        fail("UI target identity is missing")
     expected_policy = {
         "enabled": True,
         "activation": "automatic-after-loopback",
@@ -886,6 +891,10 @@ def validate_ui(entries: dict[str, Entry], manifest: dict[str, object],
         "diff_sha256": expected_diff_sha256,
         "manifest_sha256": expected_manifest_sha256,
     }
+    if target == "lidar":
+        expected_policy["target"] = target
+    elif "target" in ui:
+        fail("UI policy records a target for a non-Lidar image")
     for key, value in expected_policy.items():
         if ui.get(key) != value:
             fail(f"UI policy changed for {key}: {ui.get(key)!r}")
