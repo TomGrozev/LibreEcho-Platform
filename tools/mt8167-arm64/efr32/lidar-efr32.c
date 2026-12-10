@@ -6,6 +6,11 @@
  *                       hold RESET_N high until the process is killed
  *   flash <file.gbl>    upload a GBL through the bootloader's XMODEM upload
  *   version             ask the running application for its Spinel NCP version
+ *   probe               print which firmware answers: openthread, ezsp,
+ *                       bootloader or none (UART only)
+ *   bridge <port>       relay one TCP client raw to the UART (UART only)
+ *   gbl-check <file>    validate a GBL image; exit 0 valid, 1 invalid with the
+ *                       reason on stderr (touches no hardware)
  *
  * RESET_N has no pull-up: closing the GPIO handle returns the line to input
  * and holds the chip in reset, so `run` must stay alive for as long as the
@@ -14,18 +19,23 @@
  *
  * The radio shares uart2 with the EFR32's Gecko bootloader.  It runs without
  * hardware flow control; both the bootloader menu and the OpenThread RCP on
- * this port work with crtscts off.
+ * this port work with crtscts off.  The UART device can be overridden with
+ * LIDAR_EFR32_UART for host tests.
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/gpio.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -96,9 +106,12 @@ static void open_gpio(void) {
 
 static void open_uart(void) {
     struct termios tio;
-    uart_fd = open("/dev/ttyS2", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    const char *path = getenv("LIDAR_EFR32_UART");
+    if (!path || !*path)
+        path = "/dev/ttyS2";
+    uart_fd = open(path, O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (uart_fd < 0)
-        die("open /dev/ttyS2");
+        die(path);
     if (tcgetattr(uart_fd, &tio) < 0)
         die("tcgetattr");
     cfmakeraw(&tio);
@@ -238,6 +251,223 @@ static unsigned char *read_file(const char *path, size_t *size) {
     return data;
 }
 
+/* ---- probe -------------------------------------------------------- */
+
+static size_t collect(unsigned char *buffer, size_t capacity, int milliseconds) {
+    size_t used = 0;
+    for (int waited = 0; waited < milliseconds; waited += 20) {
+        int byte = read_byte(20);
+        if (byte >= 0 && used < capacity)
+            buffer[used++] = (unsigned char)byte;
+    }
+    return used;
+}
+
+static int contains(const unsigned char *buffer, size_t size, const char *needle) {
+    size_t length = strlen(needle);
+    for (size_t i = 0; i + length <= size; i++)
+        if (memcmp(buffer + i, needle, length) == 0)
+            return 1;
+    return 0;
+}
+
+/* An ASH RSTACK frame starts with control byte 0xC1 (at the start of the
+ * reply or right after a 0x7E flag or 0x1A cancel) and ends with a 0x7E. */
+static int has_rstack(const unsigned char *buffer, size_t size) {
+    for (size_t i = 0; i < size; i++) {
+        if (buffer[i] != 0xc1)
+            continue;
+        if (i != 0 && buffer[i - 1] != 0x7e && buffer[i - 1] != 0x1a)
+            continue;
+        for (size_t j = i + 1; j < size; j++)
+            if (buffer[j] == 0x7e)
+                return 1;
+    }
+    return 0;
+}
+
+static const char *probe_firmware(void) {
+    static const unsigned char spinel[] = {0x7e, 0x81, 0x02, 0x02, 0x8e, 0x80, 0x7e};
+    static const unsigned char ash_rst[] = {0x1a, 0xc0, 0x38, 0xbc, 0x7e};
+    unsigned char reply[512];
+    size_t size;
+
+    tcflush(uart_fd, TCIOFLUSH);
+    write_all(spinel, sizeof(spinel));
+    size = collect(reply, sizeof(reply), 1500);
+    if (contains(reply, size, "OPENTHREAD"))
+        return "openthread";
+
+    tcflush(uart_fd, TCIOFLUSH);
+    write_all(ash_rst, sizeof(ash_rst));
+    size = collect(reply, sizeof(reply), 1500);
+    if (has_rstack(reply, size))
+        return "ezsp";
+
+    tcflush(uart_fd, TCIOFLUSH);
+    write_all("\r\n", 2);
+    size = collect(reply, sizeof(reply), 1000);
+    if (contains(reply, size, BOOTLOADER_BANNER))
+        return "bootloader";
+    return "none";
+}
+
+/* ---- bridge ------------------------------------------------------- */
+
+static void bridge(int port) {
+    int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int client = -1;
+    int on = 1;
+    struct sockaddr_in address;
+    unsigned char buffer[1024];
+
+    signal(SIGPIPE, SIG_IGN);
+    if (listener < 0)
+        die("socket");
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons((uint16_t)port);
+    if (bind(listener, (struct sockaddr *)&address, sizeof(address)) < 0)
+        die("bind");
+    if (listen(listener, 1) < 0)
+        die("listen");
+    for (;;) {
+        struct pollfd fds[3] = {
+            {.fd = listener, .events = POLLIN},
+            {.fd = uart_fd, .events = POLLIN},
+            {.fd = client, .events = POLLIN},  /* -1 is ignored by poll */
+        };
+        if (poll(fds, 3, -1) < 0) {
+            if (errno == EINTR)
+                continue;
+            die("poll");
+        }
+        if (fds[0].revents & POLLIN) {
+            int fresh = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+            if (fresh >= 0) {
+                if (client >= 0)
+                    close(client);
+                client = fresh;
+                setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+            }
+        }
+        if (fds[1].revents & (POLLIN | POLLERR | POLLHUP)) {
+            ssize_t got = read(uart_fd, buffer, sizeof(buffer));
+            if (got < 0 && errno != EINTR && errno != EAGAIN)
+                die("uart read");
+            /* With no client the bytes are dropped. */
+            if (got > 0 && client >= 0) {
+                ssize_t sent = 0;
+                while (sent < got) {
+                    ssize_t n = send(client, buffer + sent, (size_t)(got - sent), MSG_NOSIGNAL);
+                    if (n < 0) {
+                        if (errno == EINTR)
+                            continue;
+                        close(client);
+                        client = -1;
+                        break;
+                    }
+                    sent += n;
+                }
+            }
+        }
+        if (client >= 0 && (fds[2].revents & (POLLIN | POLLERR | POLLHUP))) {
+            ssize_t got = recv(client, buffer, sizeof(buffer), 0);
+            if (got > 0) {
+                write_all(buffer, (size_t)got);
+            } else if (got == 0 || (errno != EINTR && errno != EAGAIN)) {
+                close(client);
+                client = -1;
+            }
+        }
+    }
+}
+
+/* ---- gbl-check ---------------------------------------------------- */
+
+#define GBL_MIN_SIZE 64
+#define GBL_MAX_SIZE (1024 * 1024)
+#define GBL_TAG_HEADER 0x03a617ebu
+#define GBL_TAG_END 0xfc0404fcu
+#define GBL_TAG_ENC_INIT 0xfa0606fau
+#define GBL_TAG_ENC_DATA 0xf90707f9u
+
+static uint32_t crc32_ieee(const unsigned char *data, size_t size) {
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < size; i++) {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; bit++)
+            crc = (crc & 1) ? (crc >> 1) ^ 0xedb88320u : crc >> 1;
+    }
+    return ~crc;
+}
+
+static uint32_t le32(const unsigned char *p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* Returns NULL when valid, else the reason. */
+static const char *gbl_validate(const unsigned char *data, size_t size) {
+    size_t offset = 0;
+    int first = 1;
+    if (size < GBL_MIN_SIZE)
+        return "file is smaller than 64 bytes";
+    if (size > GBL_MAX_SIZE)
+        return "file is larger than 1 MiB";
+    while (offset < size) {
+        uint32_t tag, length;
+        if (size - offset < 8)
+            return "truncated tag header";
+        tag = le32(data + offset);
+        length = le32(data + offset + 4);
+        if (first && tag != GBL_TAG_HEADER)
+            return "first tag is not HEADER";
+        first = 0;
+        if (length > size - offset - 8)
+            return "tag length runs past the end of the file";
+        if (tag == GBL_TAG_ENC_INIT || tag == GBL_TAG_ENC_DATA)
+            return "encrypted GBL (the stock bootloader has no key)";
+        if (tag == GBL_TAG_END) {
+            uint32_t expected;
+            if (length != 4)
+                return "END tag length is not 4";
+            if (offset + 12 != size)
+                return "trailing bytes after END";
+            expected = le32(data + offset + 8);
+            if (crc32_ieee(data, offset + 8) != expected)
+                return "END CRC32 mismatch";
+            return NULL;
+        }
+        offset += 8 + length;
+    }
+    return "no END tag";
+}
+
+static int gbl_check(const char *path) {
+    FILE *file = fopen(path, "rb");
+    unsigned char *data;
+    size_t got;
+    const char *reason;
+    if (!file) {
+        fprintf(stderr, "lidar-efr32: gbl-check: %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+    data = malloc(GBL_MAX_SIZE + 1);
+    if (!data)
+        die("malloc");
+    got = fread(data, 1, GBL_MAX_SIZE + 1, file);
+    fclose(file);
+    reason = gbl_validate(data, got);
+    free(data);
+    if (reason) {
+        fprintf(stderr, "lidar-efr32: gbl-check: %s\n", reason);
+        return 1;
+    }
+    return 0;
+}
+
 static void exchange(const unsigned char *frame, size_t size, int seconds) {
     write_all(frame, size);
     for (int waited = 0; waited < seconds * 100; waited++) {
@@ -250,10 +480,30 @@ static void exchange(const unsigned char *frame, size_t size, int seconds) {
     printf("\n");
 }
 
+#define USAGE "usage: %s run|flash <file.gbl>|version|probe|bridge <port>|gbl-check <file>\n"
+
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s run|flash <file.gbl>|version\n", argv[0]);
+        fprintf(stderr, USAGE, argv[0]);
         return 2;
+    }
+    if (strcmp(argv[1], "gbl-check") == 0 && argc == 3)
+        return gbl_check(argv[2]);
+    if (strcmp(argv[1], "bridge") == 0 && argc == 3) {
+        char *end = NULL;
+        long port = strtol(argv[2], &end, 10);
+        if (*argv[2] == '\0' || *end != '\0' || port < 1 || port > 65535) {
+            fprintf(stderr, "lidar-efr32: bad port %s\n", argv[2]);
+            return 2;
+        }
+        open_uart();
+        bridge((int)port);
+        return 1;
+    }
+    if (strcmp(argv[1], "probe") == 0 && argc == 2) {
+        open_uart();
+        printf("%s\n", probe_firmware());
+        return 0;
     }
     open_uart();
     if (strcmp(argv[1], "run") == 0) {
@@ -292,6 +542,6 @@ int main(int argc, char **argv) {
         reset_chip(0);
         return 0;
     }
-    fprintf(stderr, "usage: %s run|flash <file.gbl>|version\n", argv[0]);
+    fprintf(stderr, USAGE, argv[0]);
     return 2;
 }
