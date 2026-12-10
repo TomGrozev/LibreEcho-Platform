@@ -295,6 +295,89 @@ class VendorImporterCompatTests(unittest.TestCase):
             (TOOLS_DIR / "build_recovery_image.py").read_text(),
         )
 
+    def test_product_importer_selects_matching_sibling_revision_atomically(self) -> None:
+        product_importer = TOOLS_DIR / "initramfs/product/libreecho-vendor-import"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec_dir = root / "specs"
+            spec_dir.mkdir()
+            (spec_dir / "import-profile").write_text(
+                "mode=product-per-unit-v1\n"
+                "bundle_id=lidar-mt7668-stock-v1\n"
+                "status_state=imported\n"
+                "verification=lidar-hash-pinned-ram-per-unit-calibration\n",
+                encoding="utf-8",
+            )
+            ram1_v1 = b"v1-ram1"
+            ram1_v2 = b"v2-ram1-longer"
+            ram2 = b"shared-ram2"
+            eeprom = b"\x00" * 1024
+            txpwr = b"txpwr"
+            wificfg = b"cfg"
+            for name, r1 in (("v1", ram1_v1), ("v2", ram1_v2)):
+                (spec_dir / f"lidar-mt7668-stock-{name}.tsv").write_text(
+                    f"{hashlib.sha256(r1).hexdigest()}|{len(r1)}|system/vendor/firmware/WIFI_RAM_CODE_MT7668.bin|WIFI_RAM_CODE_MT7668.bin\n"
+                    f"{hashlib.sha256(ram2).hexdigest()}|{len(ram2)}|system/vendor/firmware/WIFI_RAM_CODE2_SDIO_MT7668.bin|WIFI_RAM_CODE2_SDIO_MT7668.bin\n"
+                    "per-unit|1024|system/vendor/firmware/EEPROM_MT7668.bin|EEPROM_MT7668.bin\n"
+                    "per-unit|1-1048576|system/vendor/firmware/TxPwrLimit_MT76x8.dat|TxPwrLimit_MT76x8.dat\n"
+                    "per-unit|1-65536|system/vendor/firmware/wifi.cfg|wifi.cfg\n",
+                    encoding="utf-8",
+                )
+
+            source = root / "source"
+            write_payloads(
+                source,
+                {
+                    "WIFI_RAM_CODE_MT7668.bin": ram1_v2,
+                    "WIFI_RAM_CODE2_SDIO_MT7668.bin": ram2,
+                    "EEPROM_MT7668.bin": eeprom,
+                    "TxPwrLimit_MT76x8.dat": txpwr,
+                    "wifi.cfg": wificfg,
+                },
+            )
+            result, enrolled, status = self.run_importer(
+                root, source, spec_dir=spec_dir, importer=product_importer,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("VENDOR_IMPORT_PRODUCT_INSTALLED", result.stdout)
+            status_text = status.read_text(encoding="utf-8")
+            self.assertIn("state=imported", status_text)
+            self.assertIn("verification=lidar-hash-pinned-ram-per-unit-calibration", status_text)
+            self.assertEqual((root / "runtime-firmware/WIFI_RAM_CODE_MT7668.bin").read_bytes(), ram1_v2)
+            self.assertFalse(enrolled.exists())
+
+            # Mixed rows across v1 and v2 must fail closed.
+            bad_source = root / "bad-source"
+            write_payloads(
+                bad_source,
+                {
+                    "WIFI_RAM_CODE_MT7668.bin": ram1_v1,
+                    "WIFI_RAM_CODE2_SDIO_MT7668.bin": b"wrong-ram2",
+                    "EEPROM_MT7668.bin": eeprom,
+                    "TxPwrLimit_MT76x8.dat": txpwr,
+                    "wifi.cfg": wificfg,
+                },
+            )
+            bad_root = root / "bad"
+            bad_root.mkdir()
+            bad_result, _, bad_status = self.run_importer(
+                bad_root, bad_source, spec_dir=spec_dir, importer=product_importer,
+            )
+            self.assertNotEqual(bad_result.returncode, 0)
+            self.assertIn("VENDOR_IMPORT_PRODUCT_SET_INVALID", bad_result.stderr)
+            self.assertIn("error=VENDOR_IMPORT_PRODUCT_SET_INVALID", bad_status.read_text(encoding="utf-8"))
+
+            # LIBREECHO_VENDOR_SPEC override must stay pinned to the overridden spec alone.
+            override_root = root / "override"
+            override_root.mkdir()
+            with mock.patch.dict(os.environ, {"LIBREECHO_VENDOR_SPEC": str(spec_dir / "lidar-mt7668-stock-v1.tsv")}):
+                ovr_result, _, ovr_status = self.run_importer(
+                    override_root, source, spec_dir=spec_dir, importer=product_importer,
+                )
+            self.assertNotEqual(ovr_result.returncode, 0)
+            self.assertIn("VENDOR_IMPORT_PRODUCT_SET_INVALID", ovr_result.stderr)
+            self.assertIn("error=VENDOR_IMPORT_PRODUCT_SET_INVALID", ovr_status.read_text(encoding="utf-8"))
+
 
 class ProductImportProfileTests(unittest.TestCase):
     """The import profile lives only in the product importer."""

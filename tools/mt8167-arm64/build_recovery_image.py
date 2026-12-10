@@ -108,6 +108,12 @@ WIFI_PATCH_SHA256 = (
 )
 WIFI_PATCH_SIZE = 170990
 WIFI_VENDOR_SPEC = HERE / 'initramfs/vendor-assets/lidar-mt7668-stock-v1.tsv'
+WIFI_VENDOR_SPECS = (
+    ('etc/libreecho/vendor-assets/lidar-mt7668-stock-v1.tsv',
+     WIFI_VENDOR_SPEC),
+    ('etc/libreecho/vendor-assets/lidar-mt7668-stock-v2.tsv',
+     HERE / 'initramfs/vendor-assets/lidar-mt7668-stock-v2.tsv'),
+)
 # Product data for the shared importer: it selects the spec above and the
 # status vocabulary this image publishes.  The bytes are rendered here so the
 # shared importer carries no product identity.
@@ -124,7 +130,7 @@ IMPORT_PROFILE_PATH = 'etc/libreecho/vendor-assets/import-profile'
 PRODUCT_IMPORTER = SIBLING / 'initramfs' / 'product' / 'libreecho-vendor-import'
 PRODUCT_IMPORTER_PATH = 'usr/local/sbin/libreecho-vendor-import'
 PRODUCT_IMPORTER_SHA256 = (
-    'a5eeb1b3676c585154ddbc382dac4a53bda290c3d715619f2f4e81c0220e35ec'
+    'c0284c7cdf6ee510612033d061cf95f6c9252af3ca2bbd94837b093dfe60f948'
 )
 # Product hooks the shared control plane sources by name (see HOOKS.md beside
 # the shared initramfs).  An image that ships one of these names behaves
@@ -499,7 +505,7 @@ def add_lidar_wifi_firmware(stage: Path, manifest: dict[str, object],
         ('lib/firmware/mediatek/mt7668pr2h.bin', patch),
         ('lib/firmware/mt7668_patch_e2_hdr.bin', patch),
         ('lib/firmware/LICENCE.mediatek', licence),
-        ('etc/libreecho/vendor-assets/lidar-mt7668-stock-v1.tsv', spec),
+        *((relative, read(path)) for relative, path in WIFI_VENDOR_SPECS),
         (IMPORT_PROFILE_PATH, IMPORT_PROFILE_BYTES),
     )
     records: dict[str, object] = {}

@@ -92,6 +92,7 @@ def lidar_dts(reserved_base: str = '0x48000000',
 
 
 WIFI_VENDOR_SPEC = HERE / 'initramfs/vendor-assets/lidar-mt7668-stock-v1.tsv'
+WIFI_VENDOR_SPEC_V2 = HERE / 'initramfs/vendor-assets/lidar-mt7668-stock-v2.tsv'
 # The redistributable linux-firmware MT7668 patch is fixed at 170990 bytes and
 # one SHA-256.  The contract under test is the staged layout and inventory, not
 # the vendor payload, so the fixture is the same size and each test pins its
@@ -125,6 +126,8 @@ def wifi_staging() -> dict[str, bytes]:
         'lib/firmware/LICENCE.mediatek': wifi_licence_bytes(),
         'etc/libreecho/vendor-assets/lidar-mt7668-stock-v1.tsv':
             WIFI_VENDOR_SPEC.read_bytes(),
+        'etc/libreecho/vendor-assets/lidar-mt7668-stock-v2.tsv':
+            WIFI_VENDOR_SPEC_V2.read_bytes(),
         'etc/libreecho/vendor-assets/import-profile':
             builder.IMPORT_PROFILE_BYTES,
     }
@@ -825,6 +828,8 @@ class LidarImageTests(unittest.TestCase):
         self.assertTrue((stage / 'lib/firmware/LICENCE.mediatek').is_file())
         spec = stage / 'etc/libreecho/vendor-assets/lidar-mt7668-stock-v1.tsv'
         self.assertEqual(spec.read_bytes(), WIFI_VENDOR_SPEC.read_bytes())
+        spec_v2 = stage / 'etc/libreecho/vendor-assets/lidar-mt7668-stock-v2.tsv'
+        self.assertEqual(spec_v2.read_bytes(), WIFI_VENDOR_SPEC_V2.read_bytes())
         self.assertEqual(manifest['wifi_firmware']['patch']['sha256'],
                          self.wifi_sha)
         self.assertEqual(manifest['wifi_firmware']['patch']['size'],
@@ -918,6 +923,25 @@ class LidarImageTests(unittest.TestCase):
         with self.assertRaises(verifier.VerifyError) as caught:
             self.verify(boot, manifest, ramdisk=ramdisk)
         self.assertIn('product vendor importer', str(caught.exception))
+
+    def test_verifier_rejects_tampered_v2_vendor_spec(self):
+        entries, overlay, symlinks = staged_overlay(self.directory)
+        v2_rel = 'etc/libreecho/vendor-assets/lidar-mt7668-stock-v2.tsv'
+        tampered = b'corrupted v2 spec\n'
+        entries = [(name, mode, tampered if name == v2_rel else data)
+                   for name, mode, data in entries]
+        ramdisk = builder.compress_ramdisk(make_cpio(entries))
+        boot, record = builder.build_image(self.kernel, self.dtb, ramdisk)
+        manifest = build_manifest(record, ramdisk, symlinks, overlay,
+                                  self.applets, self.elf_sha, self.ota_key_sha)
+        manifest['wifi_firmware']['files'][v2_rel] = {
+            'sha256': builder.sha256(tampered),
+            'size': len(tampered),
+        }
+        manifest['output']['sha256'] = builder.sha256(boot)
+        with self.assertRaises(verifier.VerifyError) as caught:
+            self.verify(boot, manifest, ramdisk=ramdisk)
+        self.assertIn('differs from the pinned bytes', str(caught.exception))
 
     def test_verifier_rejects_bootctl_without_lidar_target(self):
         entries, overlay, symlinks = staged_overlay(self.directory)

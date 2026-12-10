@@ -413,21 +413,38 @@ layout_matches()
 try_shipped_specs()
 {
     candidate_layout=$1
-    if [ "$PRODUCT_MODE" -eq 1 ]; then
-        validate_spec_file "$SPEC"
+    if [ -n "$SPEC_OVERRIDE" ]; then
+        if [ "$PRODUCT_MODE" -eq 1 ]; then
+            validate_spec_file "$SPEC"
+        fi
         if layout_matches "$candidate_layout" pinned "$SPEC"; then
             ACTIVE_SPEC=$SPEC
-            VERIFICATION=$PRODUCT_VERIFICATION
+            if [ "$PRODUCT_MODE" -eq 1 ]; then
+                VERIFICATION=$PRODUCT_VERIFICATION
+            else
+                VERIFICATION=hash-pinned
+            fi
             return 0
         fi
         return 1
     fi
-    if [ -n "$SPEC_OVERRIDE" ]; then
-        if layout_matches "$candidate_layout" pinned "$SPEC"; then
-            ACTIVE_SPEC=$SPEC
-            VERIFICATION=hash-pinned
-            return 0
-        fi
+    if [ "$PRODUCT_MODE" -eq 1 ]; then
+        found_product=0
+        bundle_prefix=${BUNDLE_ID%-v*}
+        for candidate_spec in "$SPEC" "$SPEC_DIR"/"$bundle_prefix"-v*.tsv; do
+            [ -e "$candidate_spec" ] || [ -L "$candidate_spec" ] || continue
+            if [ "$candidate_spec" != "$SPEC" ] && [ "$candidate_spec" = "$SPEC_DIR/$BUNDLE_ID.tsv" ]; then
+                continue
+            fi
+            found_product=1
+            validate_spec_file "$candidate_spec"
+            if layout_matches "$candidate_layout" pinned "$candidate_spec"; then
+                ACTIVE_SPEC=$candidate_spec
+                VERIFICATION=$PRODUCT_VERIFICATION
+                return 0
+            fi
+        done
+        [ "$found_product" -eq 1 ] || fail VENDOR_IMPORT_SPEC_MISSING
         return 1
     fi
 
