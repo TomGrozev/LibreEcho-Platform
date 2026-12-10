@@ -799,7 +799,7 @@ class LidarImageTests(unittest.TestCase):
     def test_add_lidar_identity_writes_the_profile(self):
         stage = self.directory / 'identity-stage'
         stage.mkdir()
-        manifest: dict[str, object] = {}
+        manifest: dict[str, Any] = {}
         builder.add_lidar_identity(stage, manifest, 'lidar', None)
         profile = targets.audio_profile_bytes('lidar')
         audio = stage / 'etc/libreecho/audio-profile'
@@ -816,7 +816,7 @@ class LidarImageTests(unittest.TestCase):
         patch_path.write_bytes(synthetic_wifi_patch())
         licence = self.directory / 'LICENCE.mediatek'
         licence.write_bytes(wifi_licence_bytes())
-        manifest: dict[str, object] = {}
+        manifest: dict[str, Any] = {}
         builder.add_lidar_wifi_firmware(
             stage, manifest, patch_path, licence)
         patch = wifi_patch_bytes()
@@ -1041,6 +1041,74 @@ class LidarImageTests(unittest.TestCase):
         with self.assertRaises(verifier.VerifyError) as caught:
             self.verify(boot, manifest, ramdisk=ramdisk)
         self.assertIn('hash mismatch', str(caught.exception))
+
+    PUBLIC_WIFI_PROFILE = (b'# Public release profile: credentials are supplied during '
+                           b'first-boot setup.\nctrl_interface=/tmp/wpa_ctrl\n'
+                           b'update_config=1\ncountry=GB\n')
+
+    def network_stage(self, profile: bytes | None = PUBLIC_WIFI_PROFILE
+                      ) -> tuple[Path, dict[str, Any]]:
+        stage = self.directory / 'network-stage'
+        stage.mkdir()
+        supplicant = self.directory / 'wpa_supplicant'
+        supplicant.write_bytes(make_elf32_arm())
+        config = None
+        if profile is not None:
+            config = self.directory / 'wpa_supplicant.conf'
+            config.write_bytes(profile)
+        manifest: dict[str, Any] = {}
+        with mock.patch.object(builder.shared, 'require_elf_contract',
+                               return_value={}):
+            builder.add_lidar_network(stage, manifest, supplicant, config)
+        return stage, manifest
+
+    def test_network_stages_the_packaged_first_boot_profile(self):
+        # Without /etc/wifi/wpa_supplicant.conf libreecho-init logs
+        # wifi-client-suppressed-no-profile and never starts the supplicant,
+        # so first-boot setup can neither scan nor save the joined network.
+        stage, manifest = self.network_stage()
+        profile = stage / 'etc/wifi/wpa_supplicant.conf'
+        self.assertEqual(profile.read_bytes(), self.PUBLIC_WIFI_PROFILE)
+        self.assertEqual(stat.S_IMODE(profile.stat().st_mode), 0o600)
+        record = manifest['network']['wifi_profile']
+        self.assertEqual(record['path'], '/etc/wifi/wpa_supplicant.conf')
+        self.assertEqual(record['sha256'], builder.sha256(self.PUBLIC_WIFI_PROFILE))
+        self.assertTrue(record['secret_content_not_recorded'])
+        verifier.validate_network(stage_entries(stage), manifest,
+                                  {'wifi_profile_required': True})
+
+    def test_network_profile_must_reach_networkd(self):
+        for profile, message in (
+                (b'ctrl_interface=/var/run/wpa\nupdate_config=1\n', 'ctrl_interface'),
+                (b'ctrl_interface=/tmp/wpa_ctrl\n', 'update_config'),
+                (b'ctrl_interface=/tmp/wpa_ctrl\nupdate_config=0\n'
+                 b'network={\n ssid="CHANGE_ME"\n}\n', 'template')):
+            with self.subTest(message=message):
+                with self.assertRaises(builder.BuildError) as caught:
+                    builder.validate_wifi_profile(profile)
+                self.assertIn(message, str(caught.exception))
+
+    def test_verifier_requires_the_profile_when_asked(self):
+        stage, manifest = self.network_stage(profile=None)
+        self.assertFalse((stage / 'etc/wifi/wpa_supplicant.conf').exists())
+        entries = stage_entries(stage)
+        verifier.validate_network(entries, manifest, {})
+        with self.assertRaises(verifier.VerifyError) as caught:
+            verifier.validate_network(entries, manifest,
+                                      {'wifi_profile_required': True})
+        self.assertIn('Wi-Fi profile is required', str(caught.exception))
+
+    def test_verifier_rejects_a_tampered_or_unrecorded_profile(self):
+        stage, manifest = self.network_stage()
+        profile = stage / 'etc/wifi/wpa_supplicant.conf'
+        profile.write_bytes(self.PUBLIC_WIFI_PROFILE + b'# extra\n')
+        with self.assertRaises(verifier.VerifyError) as caught:
+            verifier.validate_network(stage_entries(stage), manifest, {})
+        self.assertIn('hash mismatch', str(caught.exception))
+        del manifest['network']['wifi_profile']
+        with self.assertRaises(verifier.VerifyError) as caught:
+            verifier.validate_network(stage_entries(stage), manifest, {})
+        self.assertIn('does not record', str(caught.exception))
 
     def test_round_trip_passes_independent_verifier(self):
         boot, record, manifest = self.package()
