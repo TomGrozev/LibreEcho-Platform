@@ -29,17 +29,24 @@ fails the import closed.
 
 ## Spec rows
 
-`lidar-mt7668-stock-v1.tsv` is one complete set. The importer mounts the owner's
-read-only system_a partition with `nosuid,nodev,noexec` and reads the bounded
-`system/vendor/firmware` layout. Every path component must be a real directory;
-symlinks are never followed.
+Each `lidar-mt7668-stock-v*.tsv` file is one complete set (never mixed across
+revisions). The importer mounts the owner's read-only `system_a` partition with
+`nosuid,nodev,noexec`, reads the bounded `system/vendor/firmware` layout, and
+matches against the shipped `lidar-mt7668-stock-v*.tsv` revisions. Every path
+component must be a real directory; symlinks are never followed.
 
-The two RAM codes are hash- and size-pinned:
+The two RAM codes are hash- and size-pinned per stock firmware build:
 
-| target | bytes | SHA-256 |
-| --- | --- | --- |
-| `WIFI_RAM_CODE_MT7668.bin` | 459528 | `9240c5182c89bdd98bda2655e01053ef8ea06afd45d61cf6ada3f11d65956e7d` |
-| `WIFI_RAM_CODE2_SDIO_MT7668.bin` | 51816 | `35faff6a613fefcbe33a6f6d8df885be76c546f9e78ba8ab93056a816ad87254` |
+- **`lidar-mt7668-stock-v1.tsv`**:
+  | target | bytes | SHA-256 |
+  | --- | --- | --- |
+  | `WIFI_RAM_CODE_MT7668.bin` | 459528 | `9240c5182c89bdd98bda2655e01053ef8ea06afd45d61cf6ada3f11d65956e7d` |
+  | `WIFI_RAM_CODE2_SDIO_MT7668.bin` | 51816 | `35faff6a613fefcbe33a6f6d8df885be76c546f9e78ba8ab93056a816ad87254` |
+- **`lidar-mt7668-stock-v2.tsv`** (`NS6554/4176N`, `NS6554/4156N`):
+  | target | bytes | SHA-256 |
+  | --- | --- | --- |
+  | `WIFI_RAM_CODE_MT7668.bin` | 459400 | `835bb877683489933358866421a53baa0335755489f3b83f47041275f05ef050` |
+  | `WIFI_RAM_CODE2_SDIO_MT7668.bin` | 51816 | `35faff6a613fefcbe33a6f6d8df885be76c546f9e78ba8ab93056a816ad87254` |
 
 `EEPROM_MT7668.bin` (1024 bytes), `TxPwrLimit_MT76x8.dat` (1 B to 1 MiB) and
 `wifi.cfg` (1 B to 64 KiB) contain per-unit calibration and MAC data, so their

@@ -94,6 +94,12 @@ WIFI_PATCH_SHA256 = (
 )
 WIFI_PATCH_SIZE = 170990
 WIFI_VENDOR_SPEC = HERE / 'initramfs/vendor-assets/lidar-mt7668-stock-v1.tsv'
+WIFI_VENDOR_SPECS = (
+    ('etc/libreecho/vendor-assets/lidar-mt7668-stock-v1.tsv',
+     WIFI_VENDOR_SPEC),
+    ('etc/libreecho/vendor-assets/lidar-mt7668-stock-v2.tsv',
+     HERE / 'initramfs/vendor-assets/lidar-mt7668-stock-v2.tsv'),
+)
 # The importer trusts this profile to select the spec and status vocabulary, so
 # the verifier re-derives the exact bytes instead of reading the builder.
 IMPORT_PROFILE_BYTES = (
@@ -107,7 +113,7 @@ IMPORT_PROFILE_PATH = 'etc/libreecho/vendor-assets/import-profile'
 # cannot, and shipping it silently skips the vendor import and the Wi-Fi gate.
 PRODUCT_IMPORTER_PATH = 'usr/local/sbin/libreecho-vendor-import'
 PRODUCT_IMPORTER_SHA256 = (
-    'a5eeb1b3676c585154ddbc382dac4a53bda290c3d715619f2f4e81c0220e35ec'
+    'c0284c7cdf6ee510612033d061cf95f6c9252af3ca2bbd94837b093dfe60f948'
 )
 # The shared control plane sources product hooks by name, so an image is only
 # correct when the call sites and the staged hook set agree.
@@ -412,7 +418,6 @@ def validate_initramfs(ramdisk: bytes, manifest: dict[str, Any], target: str,
             or patch.get('sha256') != WIFI_PATCH_SHA256
             or patch.get('size') != WIFI_PATCH_SIZE):
         fail('manifest does not pin the linux-firmware MT7668 patch')
-    spec = read(WIFI_VENDOR_SPEC)
     profile_record = wifi.get('import_profile')
     if (not isinstance(profile_record, dict)
             or profile_record.get('sha256') != sha256(IMPORT_PROFILE_BYTES)
@@ -422,7 +427,8 @@ def validate_initramfs(ramdisk: bytes, manifest: dict[str, Any], target: str,
         'lib/firmware/mediatek/mt7668pr2h.bin': WIFI_PATCH_SHA256,
         'lib/firmware/mt7668_patch_e2_hdr.bin': WIFI_PATCH_SHA256,
         'lib/firmware/LICENCE.mediatek': None,
-        'etc/libreecho/vendor-assets/lidar-mt7668-stock-v1.tsv': sha256(spec),
+        **{relative: sha256(read(path))
+           for relative, path in WIFI_VENDOR_SPECS},
         IMPORT_PROFILE_PATH: sha256(IMPORT_PROFILE_BYTES),
     }
     for relative, digest in expected_files.items():
