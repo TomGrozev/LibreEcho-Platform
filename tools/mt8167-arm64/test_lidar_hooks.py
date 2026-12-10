@@ -457,87 +457,9 @@ class HookStagingTests(unittest.TestCase):
             for token in ("lidar_radio", "LIDAR_SDIO_ROOT", "wifi-lidar-",
                           "mt7668", "= lidar ]", "lidar_node_worker",
                           "start_thread_border_router", "thread-service",
+                          "start_hub_service", "hub-service",
                           "ttyS2"):
                 self.assertNotIn(token, text)
-
-
-class ThreaddRadioChoiceTests(unittest.TestCase):
-    """The Thread service implements Thread only; zigbee fails closed visibly.
-
-    The extracted functions are the shipped ones.  `log` and `is_running` are
-    stubbed so the test observes what start_service decides without a board.
-    """
-
-    SCRIPT = HERE / "thread/libreecho-threadd"
-
-    def run_start(self, config_text: str):
-        text = self.SCRIPT.read_text()
-        radio_choice = function(text, "radio_choice")
-        start_service = function(text, "start_service")
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            config = root / "web-config.json"
-            config.write_text(config_text)
-            log_path = root / "threadd.log"
-            pidfile = root / "threadd.pid"
-            script = "\n".join((
-                'log() { printf "%s\\n" "$*" >> "$LOG"; }',
-                "is_running() { return 1; }",
-                radio_choice,
-                start_service,
-                'choice=$(radio_choice)',
-                'printf "choice=%s\\n" "$choice"',
-                "start_service",
-                'printf "rc=%s\\n" "$?"',
-            ))
-            env = dict(
-                os.environ,
-                CONFIG=str(config),
-                DAEMON=str(root / "missing-otbr-agent"),
-                PIDFILE=str(pidfile),
-                STATE=str(root / "thread"),
-                LOGFILE=str(root / "unused.log"),
-                LOG=str(log_path),
-            )
-            proc = subprocess.run(("sh", "-c", script), env=env, text=True,
-                                  capture_output=True, check=False)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            log = log_path.read_text() if log_path.exists() else ""
-            return proc.stdout, log, pidfile.exists()
-
-    def test_thread_reaches_the_agent_and_starts_nothing_without_it(self):
-        out, log, pidfile = self.run_start('{"radio": "thread"}')
-        self.assertIn("choice=thread", out)
-        self.assertIn("otbr-agent is not on this image", log)
-        self.assertFalse(pidfile)
-
-    def test_none_leaves_the_radio_alone(self):
-        out, log, pidfile = self.run_start('{"radio": "none"}')
-        self.assertIn("choice=none", out)
-        self.assertIn("radio choice is none", log)
-        self.assertNotIn("otbr-agent", log)
-        self.assertFalse(pidfile)
-
-    def test_stored_zigbee_is_reported_unsupported_and_not_started(self):
-        out, log, pidfile = self.run_start('{"radio": "zigbee"}')
-        self.assertIn("choice=zigbee", out)
-        self.assertIn("zigbee is unsupported", out)
-        self.assertIn("zigbee is unsupported", log)
-        self.assertNotIn("otbr-agent", log)
-        self.assertFalse(pidfile)
-
-    def test_an_unknown_value_fails_closed_to_none(self):
-        out, log, pidfile = self.run_start('{"radio": "wibble"}')
-        self.assertIn("choice=none", out)
-        self.assertIn("radio choice is none", log)
-        self.assertNotIn("otbr-agent", log)
-        self.assertFalse(pidfile)
-
-    def test_a_missing_config_defaults_to_none(self):
-        out, log, pidfile = self.run_start("{}")
-        self.assertIn("choice=none", out)
-        self.assertIn("radio choice is none", log)
-        self.assertFalse(pidfile)
 
 
 if __name__ == "__main__":

@@ -1,40 +1,33 @@
-# Start the Lidar EFR32 radio service once the shared discovery responder is
-# up.  Only an image that stages the radio tool and otbr-agent also stages
-# /etc/init.d/libreecho-threadd.init; the entry decides from the persisted
-# radio setting whether to touch the chip: thread starts the agent, none is
-# left alone, and a zigbee value stored by an older build is reported as
-# unsupported and also left alone.  The border agent publishes through the
-# shared responder, so discovery must be up first.
+# Start the Lidar EFR32 smart home hub service.  Only an image that stages
+# the radio tool also stages /etc/init.d/libreecho-hubd.init; the entry decides
+# from the persisted radio setting whether to touch the chip: off (and the
+# legacy "none") is left alone, zigbee keeps a Zigbee NCP behind a TCP bridge,
+# thread starts the border agent.  The Thread path joins the shared discovery
+# responder, which this hook's caller has already started.
 #
 # The shared init runs le_hook radio-service after start_shared_discovery_runtime.
 # Status 1 is reserved for "this image has no hook"; this hook returns 0.
-start_thread_border_router()
+start_hub_service()
 {
     case "$SERVICE_PROFILE" in
         production) ;;
         *)
-            log thread-service-skipped-diagnostic-profile
+            log hub-service-skipped-diagnostic-profile
             return 0
             ;;
     esac
-    if [ ! -x /etc/init.d/libreecho-threadd.init ]; then
-        log thread-service-unavailable
+    if [ ! -x /etc/init.d/libreecho-hubd.init ]; then
+        log hub-service-unavailable
         return 0
     fi
-    if ! /etc/init.d/libreecho-mdnsd.init status >/dev/null 2>&1 ||
-            [ ! -S "$MDNS_RUNTIME_ROOT/run/dbus/system_bus_socket" ]; then
-        log thread-service-discovery-unavailable
-        pmsg_marker thread-skipped-discovery
-        return 0
-    fi
-    if /etc/init.d/libreecho-threadd.init start >/tmp/libreecho-threadd.init.log 2>&1; then
-        log thread-service-started
-        pmsg_marker thread-started
+    if /etc/init.d/libreecho-hubd.init start >/tmp/libreecho-hubd.init.log 2>&1; then
+        log hub-service-started
+        pmsg_marker hub-started
     else
-        log thread-service-degraded
-        pmsg_marker thread-start-failed
+        log hub-service-degraded
+        pmsg_marker hub-start-failed
     fi
     return 0
 }
 
-start_thread_border_router
+start_hub_service

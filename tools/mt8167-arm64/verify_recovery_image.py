@@ -312,9 +312,8 @@ def _mode(record: object) -> int:
         raise VerifyError('manifest overlay mode is not octal') from exc
 
 
-THREAD_INIT = 'etc/init.d/libreecho-threadd.init'
-THREAD_FILES = ('lidar-efr32', 'otbr-agent')
-THREAD_PRIVATE_OWNERS = (
+HUB_INIT = 'etc/init.d/libreecho-hubd.init'
+HUB_PRIVATE_OWNERS = (
     'usr/local/sbin/dbus-daemon',
     'usr/local/sbin/avahi-daemon',
     'etc/dbus-1/system.conf',
@@ -322,39 +321,45 @@ THREAD_PRIVATE_OWNERS = (
 )
 
 
-def validate_thread(entries: dict[str, Any], manifest: dict[str, Any]) -> None:
-    """The Thread border router ships only with the EFR32 radio, and only once.
+def validate_hub(entries: dict[str, Any], manifest: dict[str, Any]) -> None:
+    """The smart home hub ships only with the EFR32 radio, and only once.
 
-    otbr-agent must publish through the single platform Avahi/D-Bus responder,
-    so a second daemon or daemon config in the same image is a contract
-    violation, not an alternative layout.
+    The EFR32 tool and init entry travel together; otbr-agent is present only
+    when the manifest says the Thread runtime is.  otbr-agent must publish
+    through the single platform Avahi/D-Bus responder, so a second daemon or
+    daemon config in the same image is a contract violation.  No radio
+    firmware (GBL) may be in the image.
     """
-    raw_thread = manifest.get('thread', {'enabled': False})
-    if (not isinstance(raw_thread, dict)
-            or not isinstance(raw_thread.get('enabled'), bool)):
-        fail('manifest has a malformed thread record')
-    thread = cast(dict[str, Any], raw_thread)
-    if not thread.get('enabled'):
-        if THREAD_INIT in entries:
-            fail('the Thread init entry is staged but the manifest disables it')
+    raw_hub = manifest.get('hub', {'enabled': False})
+    if (not isinstance(raw_hub, dict)
+            or not isinstance(raw_hub.get('enabled'), bool)):
+        fail('manifest has a malformed hub record')
+    hub = cast(dict[str, Any], raw_hub)
+    if not hub.get('enabled'):
+        for relative in (HUB_INIT, 'usr/local/sbin/lidar-efr32',
+                         'usr/local/sbin/otbr-agent'):
+            if relative in entries:
+                fail(f'the hub runtime is staged but the manifest disables it: {relative}')
         return
-    if thread.get('activation') != 'thread-radio-only':
-        fail('thread runtime activation differs from the contract')
-    if thread.get('discovery') != 'shared-avahi-dbus':
-        fail('thread runtime must use the shared Avahi/D-Bus responder')
-    if thread.get('start_order') != list(THREAD_FILES):
-        fail('thread runtime start order differs from the contract')
-    files = thread.get('files')
+    thread_runtime = hub.get('thread_runtime')
+    if not isinstance(thread_runtime, bool):
+        fail('manifest hub record lacks thread_runtime')
+    if hub.get('discovery') != 'shared-avahi-dbus':
+        fail('hub runtime must use the shared Avahi/D-Bus responder')
+    files = hub.get('files')
     if not isinstance(files, dict):
-        fail('manifest lacks the thread runtime records')
-    init = files.get('libreecho-threadd')
+        fail('manifest lacks the hub runtime records')
+    init = files.get('libreecho-hubd')
     if not isinstance(init, dict):
-        fail('manifest lacks the thread init record')
-    shared.require_member(entries, THREAD_INIT, str(init.get('sha256')), 0o755)
-    for name in THREAD_FILES:
+        fail('manifest lacks the hub init record')
+    shared.require_member(entries, HUB_INIT, str(init.get('sha256')), 0o755)
+    names = ('lidar-efr32', 'otbr-agent') if thread_runtime else ('lidar-efr32',)
+    if not thread_runtime and 'usr/local/sbin/otbr-agent' in entries:
+        fail('otbr-agent is staged but the manifest has no Thread runtime')
+    for name in names:
         record = files.get(name)
         if not isinstance(record, dict):
-            fail(f'manifest lacks the thread record for {name}')
+            fail(f'manifest lacks the hub record for {name}')
         digest = str(record.get('sha256'))
         entry = shared.require_member(entries, f'usr/local/sbin/{name}',
                                       digest, 0o755)
@@ -362,9 +367,12 @@ def validate_thread(entries: dict[str, Any], manifest: dict[str, Any]) -> None:
             fail(f'{name} size differs from the manifest')
         if shared.elf_info(entry.data) != (1, 40, 0x05000400, None, (), False):
             fail(f'{name} is not a static ARM32 hard-float executable')
-    for relative in THREAD_PRIVATE_OWNERS:
+    for relative in HUB_PRIVATE_OWNERS:
         if relative in entries:
-            fail(f'Thread runtime stages a private mDNS owner: {relative}')
+            fail(f'Hub runtime stages a private mDNS owner: {relative}')
+    for relative in entries:
+        if relative.endswith('.gbl'):
+            fail(f'radio firmware is staged in the image: {relative}')
 
 
 def validate_initramfs(ramdisk: bytes, manifest: dict[str, Any], target: str,
@@ -573,7 +581,7 @@ def validate_initramfs(ramdisk: bytes, manifest: dict[str, Any], target: str,
              for name in ('tinyplay', 'tinycap', 'tinymix')):
         fail('an audio tool pin was given but the image stages none')
 
-    validate_thread(entries, manifest)
+    validate_hub(entries, manifest)
 
     for relative, text in (
         ('etc/libreecho/image-profile', expected['image_profile'] + '\n'),

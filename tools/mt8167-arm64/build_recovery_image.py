@@ -670,34 +670,38 @@ def add_lidar_ota_tools(stage: Path, bootctl: Path, verifier: Path,
     }
 
 
-THREAD_INIT = HERE / 'thread' / 'libreecho-threadd'
+HUB_INIT = HERE / 'hub' / 'libreecho-hubd'
 
 
-def add_lidar_thread_runtime(stage: Path, manifest: dict[str, object],
-                             efr32: Path, otbr_agent: Path) -> None:
-    """Stage the Lidar-only Thread border router runtime.
+def add_lidar_hub_runtime(stage: Path, manifest: dict[str, object],
+                          efr32: Path, otbr_agent: Path | None = None) -> None:
+    """Stage the Lidar-only smart home hub runtime.
 
-    The EFR32 radio exists only on Lidar, so the init entry, the EFR32 tool
-    and otbr-agent are staged here and never by the shared MT8163 overlay.
-    ``lidar-efr32 run`` holds RESET_N high for the life of the border agent
-    (the line has no pull-up), and otbr-agent publishes through the one
-    Avahi/D-Bus responder that ``libreecho-mdnsd`` already supervises, so no
-    private daemon or daemon config is part of this payload.  Neither the
-    OpenThread RCP GBL nor any per-unit radio payload belongs in an image.
+    The EFR32 radio exists only on Lidar, so the init entry and the EFR32 tool
+    are staged here and never by the shared MT8163 overlay.  Zigbee mode needs
+    nothing but the tool; otbr-agent is optional and only enables Thread.
+    ``lidar-efr32 run`` holds RESET_N high while a radio mode is active (the
+    line has no pull-up), and otbr-agent publishes through the one Avahi/D-Bus
+    responder that ``libreecho-mdnsd`` already supervises, so no private
+    daemon or daemon config is part of this payload.  No radio firmware (the
+    stock NCP GBL, the OpenThread RCP GBL or any owner GBL) belongs in an
+    image.
     """
-    if THREAD_INIT.is_symlink() or not THREAD_INIT.is_file():
-        raise BuildError(f'the thread init entry is not a regular file: {THREAD_INIT}')
-    init_data = read(THREAD_INIT)
-    init_relative = 'etc/init.d/libreecho-threadd.init'
+    if HUB_INIT.is_symlink() or not HUB_INIT.is_file():
+        raise BuildError(f'the hub init entry is not a regular file: {HUB_INIT}')
+    init_data = read(HUB_INIT)
+    init_relative = 'etc/init.d/libreecho-hubd.init'
     init_target = stage / init_relative
     init_target.parent.mkdir(parents=True, exist_ok=True)
     init_target.write_bytes(init_data)
     init_target.chmod(0o755)
     records: dict[str, object] = {
-        'libreecho-threadd': {'sha256': sha256(init_data), 'size': len(init_data),
-                              'path': '/' + init_relative, 'mode': '0755'},
+        'libreecho-hubd': {'sha256': sha256(init_data), 'size': len(init_data),
+                           'path': '/' + init_relative, 'mode': '0755'},
     }
-    sources = (('lidar-efr32', efr32), ('otbr-agent', otbr_agent))
+    sources = [('lidar-efr32', efr32)]
+    if otbr_agent is not None:
+        sources.append(('otbr-agent', otbr_agent))
     for name, source in sources:
         if source.is_symlink() or not source.is_file():
             raise BuildError(f'{name} is not a regular file: {source}')
@@ -713,12 +717,12 @@ def add_lidar_thread_runtime(stage: Path, manifest: dict[str, object],
         elf = shared.require_elf_contract(destination, 0x05000400, None, (), False)
         records[name] = {'sha256': sha256(data), 'size': len(data),
                          'path': '/' + relative, 'elf': elf}
-    manifest['thread'] = {'enabled': True,
-                          'activation': 'thread-radio-only',
-                          'start_order': ['lidar-efr32', 'otbr-agent'],
-                          'discovery': 'shared-avahi-dbus',
-                          'init': '/' + init_relative,
-                          'files': records}
+    manifest['hub'] = {'enabled': True,
+                       'modes': ['off', 'zigbee'] + (['thread'] if otbr_agent is not None else []),
+                       'thread_runtime': otbr_agent is not None,
+                       'discovery': 'shared-avahi-dbus',
+                       'init': '/' + init_relative,
+                       'files': records}
 
 
 def add_lidar_network(stage: Path, manifest: dict[str, object],
@@ -832,16 +836,15 @@ def disabled_ssh_record() -> dict[str, object]:
     }
 
 
-def validate_lidar_thread_inputs(parser: argparse.ArgumentParser,
-                                 args: argparse.Namespace) -> bool:
-    """The Thread runtime belongs to Lidar only and is staged as a whole."""
-    values = (args.lidar_efr32, args.otbr_agent)
-    if any(value is not None for value in values) and not all(
-            value is not None for value in values):
-        parser.error('--lidar-efr32 and --otbr-agent must be given together')
-    if any(value is not None for value in values) and args.target != 'lidar':
+def validate_lidar_hub_inputs(parser: argparse.ArgumentParser,
+                              args: argparse.Namespace) -> bool:
+    """The hub runtime belongs to Lidar only; otbr-agent is its optional Thread part."""
+    if args.otbr_agent is not None and args.lidar_efr32 is None:
+        parser.error('--otbr-agent requires --lidar-efr32')
+    if ((args.lidar_efr32 is not None or args.otbr_agent is not None)
+            and args.target != 'lidar'):
         parser.error('--lidar-efr32/--otbr-agent are refused outside target lidar')
-    return values[0] is not None
+    return args.lidar_efr32 is not None
 
 
 def reject_mt8163_payload(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
@@ -923,9 +926,9 @@ def main() -> None:
     parser.add_argument('--connectivity-bundle', type=Path,
                         help='MT8163-only optional payload; refused for lidar')
     parser.add_argument('--lidar-efr32', type=Path,
-                        help='reviewed ARM32 EFR32 radio tool for the thread service')
+                        help='reviewed ARM32 EFR32 radio tool; stages the smart home hub (Zigbee bridge)')
     parser.add_argument('--otbr-agent', type=Path,
-                        help='reviewed ARM32 OpenThread border router agent')
+                        help='reviewed ARM32 OpenThread border router agent (optional; enables Thread mode)')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--ramdisk-output', type=Path)
     parser.add_argument('--manifest', type=Path)
@@ -933,7 +936,7 @@ def main() -> None:
     args = parser.parse_args()
     targets.validate_target_arguments(parser, args)
     reject_mt8163_payload(parser, args)
-    thread_runtime_enabled = validate_lidar_thread_inputs(parser, args)
+    hub_runtime_enabled = validate_lidar_hub_inputs(parser, args)
     ui_enabled = validate_ui_and_mdns_inputs(args)
     ssh_enabled = validate_ssh_inputs(args)
 
@@ -1004,7 +1007,7 @@ def main() -> None:
             'runtime_dirs': {},
             'files': {},
         },
-        'thread': {'enabled': False},
+        'hub': {'enabled': False},
     }
     overlay = SIBLING / 'initramfs'
     with tempfile.TemporaryDirectory(prefix='libreecho-lidar-initramfs-') as temporary:
@@ -1026,10 +1029,11 @@ def main() -> None:
         add_lidar_wifi_firmware(stage, manifest, args.wifi_patch.resolve(),
                                 args.wifi_licence.resolve())
         add_lidar_vendor_importer(stage, manifest)
-        if thread_runtime_enabled:
-            add_lidar_thread_runtime(stage, manifest,
-                                     args.lidar_efr32.resolve(),
-                                     args.otbr_agent.resolve())
+        if hub_runtime_enabled:
+            add_lidar_hub_runtime(stage, manifest,
+                                  args.lidar_efr32.resolve(),
+                                  args.otbr_agent.resolve()
+                                  if args.otbr_agent is not None else None)
         if args.wpa_supplicant is not None:
             add_lidar_network(stage, manifest, args.wpa_supplicant.resolve())
         audio_labels = ('tinyplay', 'tinycap', 'tinymix')

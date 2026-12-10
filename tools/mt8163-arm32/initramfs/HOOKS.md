@@ -33,7 +33,7 @@ directory.  Images that stage none keep the shared defaults.
 | `vendor-import-ready` | `libreecho-init` vendor gate | Skip the MT8163 wmt-helper requirement for an importer that stages its own firmware layout. |
 | `radio-health` | `ota-health` probe loop | A non-zero, non-1 status means the radio is unusable, so the slot is not confirmed. |
 | `radio-devnodes` | boot, beside the audio and input node workers | Materialize product radio character devices the reduced ramdisk does not expose. Runs in the background. |
-| `radio-service` | `start_ui_services`, after the shared discovery runtime | Start the staged product radio service. |
+| `radio-service` | `start_ui_services`, after the shared discovery runtime | Start the staged product radio service (Lidar: `libreecho-hubd`, which handles off/zigbee/thread). |
 
 `radio-health` is wrapped by `radio_health_failed()` so an absent hook leaves
 the shared gate skipped.
