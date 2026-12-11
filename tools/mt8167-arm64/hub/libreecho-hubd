@@ -1,0 +1,485 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          libreecho-hubd
+# Required-Start:    $network
+# Required-Stop:     $remote_fs
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+### END INIT INFO
+#
+# Smart home hub service for the Lidar EFR32 radio.
+#
+# The EFR32 runs ONE of the stock Zigbee NCP (EZSP over ASH) or an OpenThread
+# RCP.  The per-unit choice is the "radio" string in the product settings file
+# (/data/libreecho/config/web-config.json):
+#
+#   off     leave the radio alone: no reset, no flash, no holder.  The legacy
+#           value "none" and anything unknown read as off.
+#   zigbee  keep (or restore) a Zigbee NCP and expose it on a raw TCP bridge
+#           at "radio_zigbee_port" (default 6638).
+#   thread  OpenThread RCP plus otbr-agent (the original border router path).
+#
+# LibreEcho ships no radio firmware.  Every boot this service first backs up
+# the stock Amazon NCP GBL from the stock system partition into
+# /data/libreecho/firmware/stock-zigbee.gbl.  It never uploads any GBL to the
+# EFR32 unless that backup exists and validates; without it the state is
+# "error" and the radio is left untouched.  Owner payloads
+# (zigbee-ncp.gbl, lidar-ot-rcp.gbl) are never packaged in an image.
+#
+# State for the UI daemon is written atomically to
+# /run/libreecho/hub-status.json.
+#
+# otbr-agent publishes the Thread border agent through Avahi.  The platform
+# already runs one Avahi/D-Bus responder under the libreecho-mdnsd supervisor,
+# and a second responder on the same host races the first for multicast DNS,
+# so the thread path joins that stack instead of starting its own.
+
+DAEMON=${DAEMON:-/usr/local/sbin/otbr-agent}
+RUN_DIR=${RUN_DIR:-/var/run}
+PIDFILE=${PIDFILE:-$RUN_DIR/libreecho-hubd.pid}
+LOGFILE=${LOGFILE:-/var/log/libreecho-hubd.log}
+CONFIG=${CONFIG:-/data/libreecho/config/web-config.json}
+FW_DIR=${FW_DIR:-/data/libreecho/firmware}
+STOCK_GBL=${STOCK_GBL:-$FW_DIR/stock-zigbee.gbl}
+STOCK_SHA=${STOCK_SHA:-$STOCK_GBL.sha256}
+ZIGBEE_GBL=${ZIGBEE_GBL:-$FW_DIR/zigbee-ncp.gbl}
+GBL=${GBL:-$FW_DIR/lidar-ot-rcp.gbl}
+STATUS=${STATUS:-/run/libreecho/hub-status.json}
+STATE=${STATE:-/data/libreecho/thread}
+RADIO_URL=${RADIO_URL:-spinel+hdlc+uart:///dev/ttyS2?uart-baudrate=115200}
+INTERFACE=${INTERFACE:-wlan0}
+THREAD_IF=${THREAD_IF:-wpan0}
+EFR32=${EFR32:-/usr/local/sbin/lidar-efr32}
+SSD=${SSD:-start-stop-daemon}
+DEFAULT_ZIGBEE_PORT=6638
+# Stock backup source.  Partitions are found by PARTNAME, never by number.
+SYS_BLOCK=${SYS_BLOCK:-/sys/class/block}
+DEV_DIR=${DEV_DIR:-/dev}
+MOUNT_CMD=${MOUNT_CMD:-mount}
+UMOUNT_CMD=${UMOUNT_CMD:-umount}
+SHA256=${SHA256:-sha256sum}
+STOCK_MNT=${STOCK_MNT:-/run/libreecho/stock-mnt}
+STOCK_PARTS=${STOCK_PARTS:-system_a system_b}
+STOCK_REL=${STOCK_REL:-system/vendor/firmware/silabs/xncp-fw.gbl}
+STOCK_REL_ALT=${STOCK_REL_ALT:-vendor/firmware/silabs/xncp-fw.gbl}
+# The shared responder is boot-contained Platform infrastructure; these paths
+# are the same ones /etc/init.d/libreecho-mdnsd.init and the AirPlay wrapper
+# use.  Bus ownership stays with that supervisor: this service never starts,
+# stops or configures Avahi or D-Bus.
+MDNS_INIT=${MDNS_INIT:-/etc/init.d/libreecho-mdnsd.init}
+MDNS_RUNTIME_ROOT=${MDNS_RUNTIME_ROOT:-/usr/local/lib/libreecho-mdns/root}
+MDNS_BUS_SOCKET=${MDNS_BUS_SOCKET:-$MDNS_RUNTIME_ROOT/run/dbus/system_bus_socket}
+MDNS_START_TIMEOUT=${MDNS_START_TIMEOUT:-15}
+
+MODE=off
+ZPORT=$DEFAULT_ZIGBEE_PORT
+STOCK_OK=0
+STOCK_HASH=
+BRIDGE_UP=0
+
+KMSG=${KMSG:-/dev/kmsg}
+log() { { echo "libreecho-hubd: $*" > "$KMSG"; } 2>/dev/null || true; }
+
+# ---- settings -----------------------------------------------------------
+
+config_string() {  # config_string <key>
+    [ -r "$CONFIG" ] || return 0
+    sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\\([a-z]*\\)\".*/\\1/p" \
+        "$CONFIG" 2>/dev/null | sed -n '1p'
+}
+
+radio_choice() {
+    choice=$(config_string radio)
+    case "$choice" in
+        thread|zigbee|off) printf '%s\n' "$choice" ;;
+        *) printf 'off\n' ;;  # includes the legacy "none"
+    esac
+}
+
+radio_zigbee_port() {
+    port=
+    if [ -r "$CONFIG" ]; then
+        port=$(sed -n 's/.*"radio_zigbee_port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
+            "$CONFIG" 2>/dev/null | sed -n '1p')
+    fi
+    case "$port" in
+        ''|*[!0-9]*) printf '%s\n' "$DEFAULT_ZIGBEE_PORT"; return 0 ;;
+    esac
+    if [ "${#port}" -gt 5 ] || [ "$port" -lt 1024 ] || [ "$port" -gt 65535 ]; then
+        printf '%s\n' "$DEFAULT_ZIGBEE_PORT"
+        return 0
+    fi
+    printf '%s\n' "$port"
+}
+
+# ---- status -------------------------------------------------------------
+
+# write_status <state> <firmware> <message>
+write_status() {
+    # Keep the file well under the UI's 2048 byte limit: drop quotes and
+    # backslashes, flatten control characters, cap the length.  The device's
+    # BusyBox tr has no [:print:] class (it reads it as the letters [:print]),
+    # so name the printable ASCII range instead.
+    message=$(printf '%s' "$3" | tr -d '"\\' | tr -c ' -~' ' ' | cut -c1-200)
+    if [ "$STOCK_OK" = 1 ]; then backup=true; else backup=false; fi
+    if [ "$BRIDGE_UP" = 1 ]; then port=$ZPORT; else port=null; fi
+    dir=$(dirname "$STATUS")
+    mkdir -p "$dir" 2>/dev/null || return 0
+    tmp="$STATUS.tmp.$$"
+    printf '{"mode":"%s","state":"%s","firmware":"%s","message":"%s","stock_backup":%s,"stock_sha256":"%s","bridge_port":%s,"updated":%s}\n' \
+        "$MODE" "$1" "$2" "$message" "$backup" "$STOCK_HASH" "$port" "$(date +%s)" \
+        > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
+    chmod 644 "$tmp"
+    mv -f "$tmp" "$STATUS"
+}
+
+# ---- GBL and stock backup -----------------------------------------------
+
+gbl_valid() { "$EFR32" gbl-check "$1" 2>/dev/null; }
+
+sha256_of() { $SHA256 "$1" 2>/dev/null | sed 's/[[:space:]].*//' | tr 'A-F' 'a-f'; }
+
+stock_valid() {
+    [ -s "$STOCK_GBL" ] && [ -s "$STOCK_SHA" ] || return 1
+    want=$(sed -n '1p' "$STOCK_SHA" | sed 's/[[:space:]].*//' | tr 'A-F' 'a-f')
+    have=$(sha256_of "$STOCK_GBL")
+    [ -n "$want" ] && [ "$want" = "$have" ] || return 1
+    gbl_valid "$STOCK_GBL" || return 1
+    STOCK_HASH=$have
+}
+
+# Copy a validated GBL into place: tmp, sync, rename; the checksum goes in
+# last so a crash in between leaves no half-trusted pair.
+store_stock() {  # store_stock <source>
+    tmp="$STOCK_GBL.tmp.$$"
+    cp "$1" "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    chmod 600 "$tmp"
+    if ! gbl_valid "$tmp"; then rm -f "$tmp"; return 1; fi
+    digest=$(sha256_of "$tmp")
+    [ -n "$digest" ] || { rm -f "$tmp"; return 1; }
+    printf '%s\n' "$digest" > "$STOCK_SHA.tmp.$$" || { rm -f "$tmp" "$STOCK_SHA.tmp.$$"; return 1; }
+    chmod 600 "$STOCK_SHA.tmp.$$"
+    sync
+    mv -f "$tmp" "$STOCK_GBL" || { rm -f "$tmp" "$STOCK_SHA.tmp.$$"; return 1; }
+    mv -f "$STOCK_SHA.tmp.$$" "$STOCK_SHA" || return 1
+    sync
+    STOCK_HASH=$digest
+}
+
+partition_device() {  # partition_device <PARTNAME>
+    for uevent in "$SYS_BLOCK"/*/uevent; do
+        [ -r "$uevent" ] || continue
+        grep -qx "PARTNAME=$1" "$uevent" 2>/dev/null || continue
+        name=$(sed -n 's/^DEVNAME=//p' "$uevent" | sed -n '1p')
+        [ -n "$name" ] || name=$(basename "$(dirname "$uevent")")
+        printf '%s/%s\n' "$DEV_DIR" "$name"
+        return 0
+    done
+    return 1
+}
+
+# Mount one stock partition read-only, take the first valid GBL and always
+# unmount again.
+backup_from_partition() {  # backup_from_partition <PARTNAME>
+    device=$(partition_device "$1") || { log "no partition named $1"; return 1; }
+    mkdir -p "$STOCK_MNT" || return 1
+    "$MOUNT_CMD" -o ro "$device" "$STOCK_MNT" >/dev/null 2>&1 || {
+        log "cannot mount $1 read-only"
+        return 1
+    }
+    found=1
+    for rel in $STOCK_REL $STOCK_REL_ALT; do
+        candidate="$STOCK_MNT/$rel"
+        [ -f "$candidate" ] || continue
+        if gbl_valid "$candidate" && store_stock "$candidate"; then
+            found=0
+            break
+        fi
+        log "$1:$rel is not a usable GBL"
+    done
+    "$UMOUNT_CMD" "$STOCK_MNT" >/dev/null 2>&1 || log "cannot unmount $1"
+    return $found
+}
+
+ensure_stock_backup() {
+    old_umask=$(umask)
+    umask 077
+    mkdir -p "$FW_DIR" 2>/dev/null && chmod 700 "$FW_DIR" 2>/dev/null
+    if stock_valid; then
+        STOCK_OK=1
+    elif [ -x "$EFR32" ]; then
+        for part in $STOCK_PARTS; do
+            if backup_from_partition "$part" && stock_valid; then
+                STOCK_OK=1
+                log "stock NCP firmware backed up from $part ($STOCK_HASH)"
+                break
+            fi
+        done
+    fi
+    umask "$old_umask"
+    [ "$STOCK_OK" = 1 ] || { STOCK_HASH=; log "stock firmware not backed up"; return 1; }
+}
+
+# ---- process helpers ------------------------------------------------------
+
+running_pids() {
+    for entry in /proc/[0-9]*; do
+        candidate=${entry#/proc/}
+        [ "$candidate" = "$$" ] && continue
+        [ -r "$entry/cmdline" ] || continue
+        argv0=$(tr '\0' '\n' < "$entry/cmdline" 2>/dev/null | sed -n '1p')
+        [ "$argv0" = "$DAEMON" ] && printf '%s\n' "$candidate"
+    done
+}
+
+pidfile_pid_of() {  # pidfile_pid_of <pidfile>
+    [ -s "$1" ] || return 1
+    pid=$(sed -n '1p' "$1")
+    case "$pid" in *[!0-9]*|'') return 1 ;; esac
+    kill -0 "$pid" 2>/dev/null || return 1
+    printf '%s\n' "$pid"
+}
+
+helper_pidfile() { printf '%s/libreecho-hubd-%s.pid\n' "$RUN_DIR" "$1"; }
+
+is_running() {
+    pidfile_pid_of "$PIDFILE" >/dev/null && return 0
+    pidfile_pid_of "$(helper_pidfile bridge)" >/dev/null && return 0
+    [ -n "$(running_pids)" ]
+}
+
+spawn() {  # spawn <pidfile> <binary> [args...]
+    pidfile=$1
+    binary=$2
+    shift 2
+    if command -v "$SSD" >/dev/null 2>&1; then
+        "$SSD" -S -b -m -p "$pidfile" -x "$binary" -- "$@"
+    else
+        setsid "$binary" "$@" </dev/null >>"$LOGFILE" 2>&1 &
+        echo "$!" >"$pidfile"
+    fi
+}
+
+stop_pidfile() {  # stop_pidfile <pidfile>
+    [ -s "$1" ] || return 0
+    pid=$(sed -n '1p' "$1")
+    case "$pid" in *[!0-9]*|'') rm -f "$1"; return 0 ;; esac
+    kill "$pid" 2>/dev/null
+    count=0
+    while kill -0 "$pid" 2>/dev/null && [ "$count" -lt 5 ]; do sleep 1; count=$((count + 1)); done
+    kill -KILL "$pid" 2>/dev/null
+    rm -f "$1"
+}
+
+# RESET_N has no pull-up on this board: a released line parks the EFR32 in
+# reset.  `lidar-efr32 run` therefore stays alive and
+# keeps the line driven high; this pidfile is that holder.
+start_holder() {
+    pidfile=$(helper_pidfile radio)
+    if pidfile_pid_of "$pidfile" >/dev/null; then
+        return 0
+    fi
+    spawn "$pidfile" "$EFR32" run || { log "cannot start the EFR32 application"; return 1; }
+    count=0
+    while [ "$count" -lt 5 ] && ! pidfile_pid_of "$pidfile" >/dev/null; do
+        sleep 1
+        count=$((count + 1))
+    done
+    pidfile_pid_of "$pidfile" >/dev/null || { log "the EFR32 application did not start"; return 1; }
+}
+
+stop_holder() { stop_pidfile "$(helper_pidfile radio)"; }
+
+# `probe`, `version` and `bridge` read the UART only, so they work while the
+# radio holder owns the two control lines.
+probe_radio() {
+    answer=$("$EFR32" probe 2>/dev/null) || answer=none
+    case "$answer" in
+        openthread|ezsp|bootloader|none) printf '%s\n' "$answer" ;;
+        *) printf 'none\n' ;;
+    esac
+}
+
+# `version` reads the UART only, so the probe works while the radio holder
+# below owns the two control lines.
+rcp_is_openthread() {
+    version=$("$EFR32" version 2>/dev/null) || return 1
+    case "$version" in
+        *4f50454e544852454144*) return 0 ;;  # "OPENTHREAD" in the Spinel reply
+    esac
+    return 1
+}
+
+# The bootloader upload drives both lines itself, so the holder lets go
+# first; the upload releases them again on exit, so a new holder must come up
+# before the application can answer.  Never reached without a valid stock
+# backup (see the safety rule above).
+flash_gbl() {  # flash_gbl <file>
+    stop_holder
+    log "uploading $1 through the EFR32 bootloader"
+    "$EFR32" flash "$1" || { log "GBL upload failed"; return 1; }
+    log "GBL uploaded"
+    start_holder
+}
+
+# ---- zigbee ---------------------------------------------------------------
+
+start_zigbee() {
+    ZPORT=$(radio_zigbee_port)
+    write_status starting unknown "starting the Zigbee NCP"
+    [ -x "$EFR32" ] || { write_status error untouched "efr32 tool missing"; return 1; }
+    # Until a holder drives RESET_N high the chip sits in reset, so a probe
+    # without one would fail and reflash a working NCP on every boot.
+    start_holder || { write_status error unknown "the EFR32 application did not start"; return 1; }
+    seen=$(probe_radio)
+    if [ "$seen" != ezsp ]; then
+        if [ -r "$ZIGBEE_GBL" ] && gbl_valid "$ZIGBEE_GBL"; then
+            source_gbl=$ZIGBEE_GBL
+        elif [ -e "$ZIGBEE_GBL" ]; then
+            stop_holder
+            write_status error untouched "zigbee-ncp.gbl is not a valid GBL"
+            return 1
+        else
+            source_gbl=$STOCK_GBL
+        fi
+        write_status flashing "$seen" "uploading $(basename "$source_gbl")"
+        if ! flash_gbl "$source_gbl"; then
+            write_status error unknown "firmware upload failed"
+            return 1
+        fi
+        seen=$(probe_radio)
+        if [ "$seen" != ezsp ]; then
+            write_status error "$( [ "$seen" = bootloader ] && echo bootloader || echo unknown )" \
+                "the Zigbee NCP does not answer after the upload"
+            return 1
+        fi
+    fi
+    spawn "$(helper_pidfile bridge)" "$EFR32" bridge "$ZPORT" ||
+        { write_status error zigbee-ncp "cannot start the bridge"; return 1; }
+    sleep 1
+    if ! pidfile_pid_of "$(helper_pidfile bridge)" >/dev/null; then
+        write_status error zigbee-ncp "the bridge did not stay up on port $ZPORT"
+        return 1
+    fi
+    BRIDGE_UP=1
+    write_status running zigbee-ncp "Zigbee NCP bridge on port $ZPORT"
+}
+
+# ---- thread ---------------------------------------------------------------
+
+bring_up_radio() {
+    [ -x "$EFR32" ] || { log "efr32 tool missing"; return 1; }
+    # Until a holder drives RESET_N high the chip sits in reset, so a probe
+    # without one would fail and reflash a working RCP on every boot.
+    start_holder || return 1
+    rcp_is_openthread && return 0
+    [ -r "$GBL" ] || {
+        log "no OpenThread RCP answers and $GBL is missing"
+        stop_holder
+        write_status error untouched "no OpenThread RCP answers and lidar-ot-rcp.gbl is missing"
+        return 1
+    }
+    if ! gbl_valid "$GBL"; then
+        log "$GBL is not a valid GBL"
+        stop_holder
+        write_status error untouched "lidar-ot-rcp.gbl is not a valid GBL"
+        return 1
+    fi
+    write_status flashing unknown "uploading lidar-ot-rcp.gbl"
+    flash_gbl "$GBL" || return 1
+    rcp_is_openthread || { log "the RCP does not answer"; return 1; }
+}
+
+# Join the platform's single Avahi/D-Bus responder.  The wrapper owns the
+# lifecycle; asking it to start is idempotent and refuses to launch while a
+# competing responder exists, so a failure here is reported, never worked
+# around with a private daemon.
+ensure_discovery() {
+    [ -x "$MDNS_INIT" ] || { log "shared discovery wrapper is not on this image"; return 1; }
+    if [ ! -S "$MDNS_BUS_SOCKET" ]; then
+        "$MDNS_INIT" start >/dev/null 2>&1 || log "shared discovery start failed"
+    fi
+    count=0
+    while [ ! -S "$MDNS_BUS_SOCKET" ] && [ "$count" -lt "$MDNS_START_TIMEOUT" ]; do
+        sleep 1
+        count=$((count + 1))
+    done
+    [ -S "$MDNS_BUS_SOCKET" ] || { log "the shared D-Bus socket did not come up"; return 1; }
+    DBUS_SYSTEM_BUS_ADDRESS="unix:path=$MDNS_BUS_SOCKET"
+    export DBUS_SYSTEM_BUS_ADDRESS
+}
+
+start_thread() {
+    write_status starting unknown "starting the Thread border router"
+    [ -x "$DAEMON" ] || {
+        log "otbr-agent is not on this image"
+        write_status error untouched "otbr-agent is not on this image"
+        return 0
+    }
+    mkdir -p "$STATE" "$(dirname "$PIDFILE")" "$(dirname "$LOGFILE")"
+    chmod 700 "$STATE"
+    if ! bring_up_radio; then
+        [ -f "$STATUS" ] && grep -q '"state":"error"' "$STATUS" ||
+            write_status error unknown "the OpenThread RCP does not answer"
+        return 1
+    fi
+    if ! ensure_discovery; then
+        stop_holder
+        write_status error openthread-rcp "shared discovery is not available"
+        return 1
+    fi
+    # -I names the Thread netdev, -B the Wi-Fi backbone, and the Spinel URL is
+    # positional in the pinned ot-br-posix (src/agent/main.cpp PrintHelp).
+    if command -v "$SSD" >/dev/null 2>&1; then
+        "$SSD" -S -b -m -p "$PIDFILE" -x "$DAEMON" -- \
+            -I "$THREAD_IF" -B "$INTERFACE" "$RADIO_URL" -d 5
+    else
+        setsid "$DAEMON" -I "$THREAD_IF" -B "$INTERFACE" "$RADIO_URL" -d 5 \
+            </dev/null >>"$LOGFILE" 2>&1 &
+        echo "$!" >"$PIDFILE"
+    fi
+    write_status running openthread-rcp "OpenThread border router running"
+}
+
+# ---- entry points -----------------------------------------------------------
+
+start_service() {
+    is_running && { echo "already running"; return 0; }
+    MODE=$(radio_choice)
+    mkdir -p "$RUN_DIR" "$(dirname "$LOGFILE")" 2>/dev/null
+    ensure_stock_backup
+    case "$MODE" in
+        off)
+            log "radio choice is off"
+            echo "radio choice is off"
+            write_status off untouched "radio is off; the EFR32 is left alone"
+            return 0 ;;
+    esac
+    if [ "$STOCK_OK" != 1 ]; then
+        echo "stock firmware not backed up"
+        write_status error untouched "stock firmware not backed up"
+        return 1
+    fi
+    case "$MODE" in
+        zigbee) start_zigbee ;;
+        thread) start_thread ;;
+    esac
+}
+
+stop_service() {
+    MODE=$(radio_choice)
+    stop_pidfile "$PIDFILE"
+    for stray in $(running_pids); do kill "$stray" 2>/dev/null; done
+    stop_pidfile "$(helper_pidfile bridge)"
+    stop_holder
+    [ -f "$STATUS" ] && write_status off unknown "service stopped"
+    return 0
+}
+
+case "${1:-}" in
+    start) start_service ;;
+    stop) stop_service ;;
+    restart) stop_service; start_service ;;
+    status) is_running && echo running || { echo stopped; exit 3; } ;;
+    *) echo "Usage: $0 {start|stop|restart|status}"; exit 1 ;;
+esac

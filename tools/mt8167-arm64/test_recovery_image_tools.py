@@ -809,6 +809,161 @@ class LidarImageTests(unittest.TestCase):
                          {'sha256': builder.sha256(profile), 'size': len(profile)})
         self.assertTrue(manifest['audio']['enabled'])
 
+    def test_hub_runtime_inputs(self):
+        parser = argparse.ArgumentParser()
+        # otbr-agent alone is refused: the EFR32 tool is the hub's core.
+        args = argparse.Namespace(target='lidar', lidar_efr32=None,
+                                  otbr_agent=Path('agent'))
+        with self.assertRaises(SystemExit):
+            builder.validate_lidar_hub_inputs(parser, args)
+        args = argparse.Namespace(target='radar_puffin', lidar_efr32=Path('efr32'),
+                                  otbr_agent=None)
+        with self.assertRaises(SystemExit):
+            builder.validate_lidar_hub_inputs(parser, args)
+        # The EFR32 tool alone stages the hub (Zigbee needs no otbr-agent).
+        args = argparse.Namespace(target='lidar', lidar_efr32=Path('efr32'),
+                                  otbr_agent=None)
+        self.assertTrue(builder.validate_lidar_hub_inputs(parser, args))
+        args = argparse.Namespace(target='lidar', lidar_efr32=Path('efr32'),
+                                  otbr_agent=Path('agent'))
+        self.assertTrue(builder.validate_lidar_hub_inputs(parser, args))
+        args = argparse.Namespace(target='lidar', lidar_efr32=None, otbr_agent=None)
+        self.assertFalse(builder.validate_lidar_hub_inputs(parser, args))
+
+    def stage_hub(self, name, with_agent):
+        stage = self.directory / name
+        stage.mkdir()
+        tool = self.directory / 'lidar-efr32'
+        tool.write_bytes(b'efr32 tool')
+        agent = None
+        if with_agent:
+            agent = self.directory / 'otbr-agent'
+            agent.write_bytes(b'otbr agent')
+        manifest: dict[str, object] = {}
+        with mock.patch.object(builder.shared, 'require_elf_contract',
+                               return_value={}):
+            builder.add_lidar_hub_runtime(stage, manifest, tool, agent)
+        return stage, manifest
+
+    def test_hub_runtime_stages_tool_without_otbr_agent(self):
+        stage, manifest = self.stage_hub('hub-zigbee-stage', False)
+        init = stage / 'etc/init.d/libreecho-hubd.init'
+        self.assertEqual(init.read_bytes(),
+                         (HERE / 'hub' / 'libreecho-hubd').read_bytes())
+        self.assertEqual(stat.S_IMODE(init.stat().st_mode), 0o755)
+        member = stage / 'usr/local/sbin/lidar-efr32'
+        self.assertEqual(member.read_bytes(), b'efr32 tool')
+        self.assertFalse((stage / 'usr/local/sbin/otbr-agent').exists())
+        self.assertTrue(manifest['hub']['enabled'])
+        self.assertFalse(manifest['hub']['thread_runtime'])
+        self.assertEqual(manifest['hub']['modes'], ['off', 'zigbee'])
+        self.assertNotIn('otbr-agent', manifest['hub']['files'])
+
+    def test_hub_runtime_stages_only_on_lidar(self):
+        stage, manifest = self.stage_hub('hub-thread-stage', True)
+        init = stage / 'etc/init.d/libreecho-hubd.init'
+        self.assertEqual(stat.S_IMODE(init.stat().st_mode), 0o755)
+        for name, data in (('lidar-efr32', b'efr32 tool'),
+                           ('otbr-agent', b'otbr agent')):
+            member = stage / 'usr/local/sbin' / name
+            self.assertEqual(member.read_bytes(), data)
+            self.assertEqual(stat.S_IMODE(member.stat().st_mode), 0o755)
+            self.assertEqual(manifest['hub']['files'][name]['sha256'],
+                             builder.sha256(data))
+        self.assertTrue(manifest['hub']['thread_runtime'])
+        self.assertEqual(manifest['hub']['modes'], ['off', 'zigbee', 'thread'])
+        self.assertEqual(manifest['hub']['discovery'], 'shared-avahi-dbus')
+        # otbr-agent publishes through the platform responder, so the payload
+        # carries no second Avahi/D-Bus owner of its own.
+        for relative in ('usr/local/sbin/dbus-daemon',
+                         'usr/local/sbin/avahi-daemon',
+                         'etc/dbus-1/system.conf',
+                         'etc/avahi/avahi-daemon.conf'):
+            self.assertFalse((stage / relative).exists())
+        self.assertFalse(any(path.suffix == '.gbl' for path in stage.rglob('*')))
+
+    def test_shared_overlay_never_stages_the_hub_runtime(self):
+        # Radar, Biscuit and Puffin share the sibling overlay and have no EFR32
+        # radio, so the hub entry and its helpers stay out of that tree.
+        for name in ('libreecho-hubd', 'libreecho-threadd',
+                     'etc/init.d/libreecho-hubd.init',
+                     'etc/init.d/libreecho-threadd.init',
+                     'otbr-agent', 'lidar-efr32'):
+            self.assertFalse((SIBLING_OVERLAY / name).exists())
+
+    def test_old_thread_entry_is_gone(self):
+        self.assertFalse((HERE / 'thread' / 'libreecho-threadd').exists())
+
+    def test_hub_runtime_refuses_a_gbl_payload(self):
+        stage = self.directory / 'gbl-stage'
+        stage.mkdir()
+        gbl = self.directory / 'lidar-ot-rcp.gbl'
+        gbl.write_bytes(b'not an image payload')
+        tool = self.directory / 'tool'
+        tool.write_bytes(b'tool')
+        with self.assertRaises(builder.BuildError):
+            builder.add_lidar_hub_runtime(stage, {}, tool, gbl)
+        with self.assertRaises(builder.BuildError):
+            builder.add_lidar_hub_runtime(stage, {}, gbl, None)
+        self.assertEqual(sorted(path.name for path in stage.rglob('*')
+                                if path.is_file()),
+                         ['libreecho-hubd.init'])
+
+    def hub_entries(self, with_agent):
+        stage, manifest = self.stage_hub(
+            'hub-verify-%s' % ('t' if with_agent else 'z'), with_agent)
+        elf = verifier.shared.elf_info
+        entries = {}
+        for path in stage.rglob('*'):
+            if path.is_file():
+                data = path.read_bytes()
+                entries[str(path.relative_to(stage))] = mock.Mock(
+                    data=data, mode=0o100755)
+        return entries, manifest, elf
+
+    def run_validate_hub(self, entries, manifest):
+        def require_member(found, relative, digest, mode):
+            if relative not in found:
+                raise verifier.VerifyError(f'{relative} is missing')
+            self.assertEqual(found[relative].mode & 0o777, mode)
+            if verifier.sha256(found[relative].data) != digest:
+                raise verifier.VerifyError(f'{relative} hash differs')
+            return found[relative]
+        with mock.patch.object(verifier.shared, 'require_member', require_member), \
+                mock.patch.object(verifier.shared, 'elf_info',
+                                  return_value=(1, 40, 0x05000400, None, (), False)):
+            verifier.validate_hub(entries, manifest)
+
+    def test_verifier_accepts_hub_with_and_without_otbr_agent(self):
+        for with_agent in (False, True):
+            entries, manifest, _ = self.hub_entries(with_agent)
+            self.run_validate_hub(entries, manifest)
+
+    def test_verifier_rejects_hub_inconsistencies(self):
+        entries, manifest, _ = self.hub_entries(False)
+        # otbr-agent staged though the manifest has no Thread runtime.
+        extra = dict(entries)
+        extra['usr/local/sbin/otbr-agent'] = mock.Mock(data=b'x', mode=0o100755)
+        with self.assertRaises(verifier.VerifyError):
+            self.run_validate_hub(extra, manifest)
+        # A GBL in the image is refused.
+        gbl = dict(entries)
+        gbl['etc/stock.gbl'] = mock.Mock(data=b'x', mode=0o100644)
+        with self.assertRaises(verifier.VerifyError):
+            self.run_validate_hub(gbl, manifest)
+        # Thread runtime claimed, agent missing.
+        entries_t, manifest_t, _ = self.hub_entries(True)
+        del entries_t['usr/local/sbin/otbr-agent']
+        with self.assertRaises(verifier.VerifyError):
+            self.run_validate_hub(entries_t, manifest_t)
+        # Disabled manifest with staged init.
+        with self.assertRaises(verifier.VerifyError):
+            self.run_validate_hub(entries, {'hub': {'enabled': False}})
+
+    def test_verifier_requires_hub_records_when_enabled(self):
+        with self.assertRaises(verifier.VerifyError):
+            verifier.validate_hub({}, {'hub': {'enabled': True}})
+
     def test_add_lidar_wifi_firmware_stages_both_driver_names(self):
         stage = self.directory / 'wifi-stage'
         stage.mkdir()
@@ -1117,6 +1272,15 @@ class LidarImageTests(unittest.TestCase):
         self.assertEqual(result['size_budget']['margin_to_16mib_bytes'],
                          budget['margin_to_16mib_bytes'])
         self.assertGreater(budget['margin_to_16mib_bytes'], 0)
+
+    def test_staged_radio_image_with_seven_hooks_verifies(self):
+        # The staged fixture carries every product hook the shared plane
+        # sources.  A verifier that expects fewer rejects the radio image even
+        # though the builder staged it correctly.
+        boot, _record, manifest = self.package()
+        self.assertEqual(set(manifest['hooks']['files']),
+                         set(verifier.PRODUCT_HOOKS))
+        self.verify(boot, manifest)
 
     def test_image_appends_only_our_tree(self):
         boot, record, manifest = self.package()

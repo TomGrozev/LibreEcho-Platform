@@ -193,6 +193,40 @@ UI and discovery inputs follow the shared MT8163 contract:
 - `--mdns-runtime PATH` stages the boot-contained shared Avahi/D-Bus runtime.
   `--service-profile production` requires it.
 
+The smart home hub is Lidar-only, because only Lidar has the EFR32 radio:
+
+- `--lidar-efr32 PATH` stages the radio tool and
+  `/etc/init.d/libreecho-hubd.init`; that alone is enough for Zigbee mode.
+  `--otbr-agent PATH` (optional, needs `--lidar-efr32`) adds the Thread border
+  agent. Both are refused outside `--target lidar`.
+- `libreecho-hubd` reads `radio` (`off`, `zigbee`, `thread`; the legacy `none`
+  means `off`) and `radio_zigbee_port` (1024-65535, default 6638) from
+  `/data/libreecho/config/web-config.json`. `off` leaves the radio alone.
+  `zigbee` keeps or restores a Zigbee NCP and runs `lidar-efr32 bridge PORT`, a
+  raw TCP<->UART relay. `thread` is the OpenThread RCP plus otbr-agent.
+- No radio firmware is packaged. Every boot the service backs up the stock
+  NCP GBL (`system_a`, then `system_b`, mounted read-only and found by
+  `PARTNAME`) to `/data/libreecho/firmware/stock-zigbee.gbl` with a `.sha256`,
+  and it never flashes the EFR32 without a valid backup. Owner payloads
+  (`zigbee-ncp.gbl`, `lidar-ot-rcp.gbl`) live in the same directory; `*.part`
+  files are UI staging and ignored. `lidar-efr32 gbl-check FILE` is the GBL
+  validity check.
+- State for the UI is written atomically to `/run/libreecho/hub-status.json`.
+- `lidar-efr32 run` holds `RESET_N` high while a radio mode is active, because
+  the line has no pull-up.
+- otbr-agent publishes through the one Avahi/D-Bus responder that
+  `/etc/init.d/libreecho-mdnsd.init` supervises. No private `dbus-daemon`,
+  `avahi-daemon` or daemon config is staged: a second responder would race
+  the shared one. `libreecho-init` starts the service after that responder is
+  up, and only when the init entry is present.
+- `manifest['hub']` records the payload. The verifier requires the staged
+  members it lists, requires otbr-agent only when `thread_runtime` is true,
+  and rejects a staged hub on an image whose manifest disables it or any
+  `.gbl` file in the image.
+- The MT8167-only inputs live here: the EFR32 tool source in `efr32/`, the hub init script in `hub/`, and the
+  ot-br-posix source pin plus the static dependency and agent builders in
+  `otbr/`.  The shared MT8163 tree carries none of them.
+
 An `--image-profile ota` image must also pass `--ui-bundle`: its OTA health
 probe runs `/usr/local/sbin/libreecho-web` and
 `/etc/init.d/libreecho-web.init`, and only the UI bundle stages them.  The
