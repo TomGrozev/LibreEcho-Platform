@@ -725,14 +725,38 @@ def add_lidar_hub_runtime(stage: Path, manifest: dict[str, object],
                        'files': records}
 
 
+WIFI_PROFILE_PATH = 'etc/wifi/wpa_supplicant.conf'
+
+
+def validate_wifi_profile(data: bytes) -> None:
+    """Refuse a client profile the first-boot setup flow cannot use.
+
+    libreecho-init copies the packaged profile to /data and rewrites an
+    existing update_config line to 1; it does not add one.  networkd talks to
+    the supplicant on /tmp/wpa_ctrl and persists the joined network with
+    SAVE_CONFIG, which wpa_supplicant refuses unless update_config=1.  Without
+    a packaged profile /init never starts the client supplicant at all.
+    """
+    if b'CHANGE_ME' in data:
+        raise BuildError('refusing to package the unconfigured Wi-Fi profile template')
+    lines = [line.strip() for line in data.decode('utf-8', 'strict').splitlines()]
+    if 'ctrl_interface=/tmp/wpa_ctrl' not in lines:
+        raise BuildError('Wi-Fi profile must set ctrl_interface=/tmp/wpa_ctrl for networkd')
+    if not any(re.fullmatch(r'update_config=[01]', line) for line in lines):
+        raise BuildError('Wi-Fi profile must carry an update_config line '
+                         '(libreecho-init rewrites it to 1)')
+
+
 def add_lidar_network(stage: Path, manifest: dict[str, object],
-                      supplicant: Path) -> None:
-    """Stage the WLAN client supplicant the initramfs scripts start.
+                      supplicant: Path, wifi_config: Path | None = None) -> None:
+    """Stage the WLAN client supplicant and its packaged client profile.
 
     Lidar has no MT8163 WMT connectivity bundle: the MT7668 driver is
     mac80211/nl80211, so a plain static wpa_supplicant is all that the shared
     initramfs needs.  udhcpc is the bundled BusyBox applet and is already
-    linked at build time.
+    linked at build time.  The profile is the same /etc/wifi file the MT8163
+    image packages; libreecho-init seeds /data from it on first boot so the
+    client supplicant runs for setup's scan and join.
     """
     if supplicant.is_symlink() or not supplicant.is_file():
         raise BuildError(f'wpa_supplicant is not a regular file: {supplicant}')
@@ -750,6 +774,25 @@ def add_lidar_network(stage: Path, manifest: dict[str, object],
             'path': '/' + relative,
             'elf': elf,
         },
+    }
+    if wifi_config is None:
+        return
+    if wifi_config.is_symlink() or not wifi_config.is_file():
+        raise BuildError(f'Wi-Fi profile is not a regular file: {wifi_config}')
+    profile = read(wifi_config)
+    validate_wifi_profile(profile)
+    target = stage / WIFI_PROFILE_PATH
+    if target.exists() or target.is_symlink():
+        raise BuildError(f'Wi-Fi profile collides with {target}')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(profile)
+    target.chmod(0o600)
+    manifest['network']['wifi_profile'] = {
+        'path': '/' + WIFI_PROFILE_PATH,
+        'sha256': sha256(profile),
+        'size': len(profile),
+        'mode': '0600',
+        'secret_content_not_recorded': True,
     }
 
 
@@ -905,6 +948,9 @@ def main() -> None:
                         help='user-mode ARM emulator used to inventory BusyBox applets')
     parser.add_argument('--wpa-supplicant', type=Path,
                         help='staged static ARM32 wpa_supplicant for the WLAN client')
+    parser.add_argument('--wifi-config', type=Path,
+                        help='packaged client profile (/etc/wifi/wpa_supplicant.conf); '
+                             'requires --wpa-supplicant')
     parser.add_argument('--tinyplay', type=Path,
                         help='staged static ARM32 tinyplay')
     parser.add_argument('--tinycap', type=Path,
@@ -937,6 +983,8 @@ def main() -> None:
     targets.validate_target_arguments(parser, args)
     reject_mt8163_payload(parser, args)
     hub_runtime_enabled = validate_lidar_hub_inputs(parser, args)
+    if args.wifi_config is not None and args.wpa_supplicant is None:
+        parser.error('--wifi-config requires --wpa-supplicant')
     ui_enabled = validate_ui_and_mdns_inputs(args)
     ssh_enabled = validate_ssh_inputs(args)
 
@@ -1035,7 +1083,9 @@ def main() -> None:
                                   args.otbr_agent.resolve()
                                   if args.otbr_agent is not None else None)
         if args.wpa_supplicant is not None:
-            add_lidar_network(stage, manifest, args.wpa_supplicant.resolve())
+            add_lidar_network(stage, manifest, args.wpa_supplicant.resolve(),
+                              args.wifi_config.resolve()
+                              if args.wifi_config is not None else None)
         audio_labels = ('tinyplay', 'tinycap', 'tinymix')
         audio_paths = [getattr(args, name) for name in audio_labels]
         if any(path is not None for path in audio_paths):

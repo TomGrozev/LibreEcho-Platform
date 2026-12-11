@@ -375,6 +375,61 @@ def validate_hub(entries: dict[str, Any], manifest: dict[str, Any]) -> None:
             fail(f'radio firmware is staged in the image: {relative}')
 
 
+WIFI_PROFILE_PATH = 'etc/wifi/wpa_supplicant.conf'
+
+
+def validate_network(entries: dict[str, Any], manifest: dict[str, Any],
+                     expected: dict[str, Any]) -> None:
+    """The WLAN client supplicant and its packaged first-boot profile."""
+    network = manifest.get('network')
+    profile_required = bool(expected.get('wifi_profile_required'))
+    if network is None:
+        if expected.get('wpa_supplicant') is not None:
+            fail('a wpa_supplicant pin was given but the image stages none')
+        if profile_required:
+            fail('a packaged Wi-Fi profile is required but the image stages none')
+        if WIFI_PROFILE_PATH in entries:
+            fail('the image stages a Wi-Fi profile the manifest does not record')
+        return
+    if not isinstance(network, dict) or not isinstance(
+            network.get('wpa_supplicant'), dict):
+        fail('manifest has a malformed network record')
+    supplicant = network['wpa_supplicant']
+    pin = expected.get('wpa_supplicant')
+    digest = str(supplicant.get('sha256'))
+    if pin is not None and digest != pin:
+        fail('wpa_supplicant hash differs from the caller pin')
+    entry = require_member(entries, 'sbin/wpa_supplicant', digest, 0o755)
+    if supplicant.get('size') != len(entry.data):
+        fail('wpa_supplicant size differs from the manifest')
+    info = shared.elf_info(entry.data)
+    if info != (1, 40, 0x05000400, None, (), False):
+        fail(f'wpa_supplicant is not a static ARM32 hard-float executable: {info!r}')
+
+    profile = network.get('wifi_profile')
+    if profile is None:
+        if profile_required:
+            fail('a packaged Wi-Fi profile is required but the image stages none')
+        if WIFI_PROFILE_PATH in entries:
+            fail('the image stages a Wi-Fi profile the manifest does not record')
+        return
+    if (not isinstance(profile, dict)
+            or profile.get('path') != '/' + WIFI_PROFILE_PATH
+            or profile.get('mode') != '0600'
+            or profile.get('secret_content_not_recorded') is not True):
+        fail('manifest has a malformed Wi-Fi profile record')
+    member = require_member(entries, WIFI_PROFILE_PATH,
+                            str(profile.get('sha256')), 0o600)
+    if profile.get('size') != len(member.data):
+        fail('Wi-Fi profile size differs from the manifest')
+    lines = [line.strip() for line in
+             member.data.decode('utf-8', 'replace').splitlines()]
+    if 'ctrl_interface=/tmp/wpa_ctrl' not in lines:
+        fail('Wi-Fi profile does not set ctrl_interface=/tmp/wpa_ctrl')
+    if not any(re.fullmatch(r'update_config=[01]', line) for line in lines):
+        fail('Wi-Fi profile has no update_config line')
+
+
 def validate_initramfs(ramdisk: bytes, manifest: dict[str, Any], target: str,
                        digest: str | None, expected: dict[str, Any]) -> None:
     initramfs = manifest.get('initramfs')
@@ -540,24 +595,7 @@ def validate_initramfs(ramdisk: bytes, manifest: dict[str, Any], target: str,
                 name.startswith('lib/firmware/') and base.startswith('ROMv2_')):
             fail(f'MT8163 Wi-Fi member in a Lidar image: {name}')
 
-    network = manifest.get('network')
-    if network is not None:
-        if not isinstance(network, dict) or not isinstance(
-                network.get('wpa_supplicant'), dict):
-            fail('manifest has a malformed network record')
-        supplicant = network['wpa_supplicant']
-        pin = expected.get('wpa_supplicant')
-        digest = str(supplicant.get('sha256'))
-        if pin is not None and digest != pin:
-            fail('wpa_supplicant hash differs from the caller pin')
-        entry = require_member(entries, 'sbin/wpa_supplicant', digest, 0o755)
-        if supplicant.get('size') != len(entry.data):
-            fail('wpa_supplicant size differs from the manifest')
-        info = shared.elf_info(entry.data)
-        if info != (1, 40, 0x05000400, None, (), False):
-            fail(f'wpa_supplicant is not a static ARM32 hard-float executable: {info!r}')
-    elif expected.get('wpa_supplicant') is not None:
-        fail('a wpa_supplicant pin was given but the image stages none')
+    validate_network(entries, manifest, expected)
 
     audio_tools = manifest.get('audio_tools')
     if audio_tools is not None:
@@ -839,6 +877,8 @@ def main() -> None:
                              'the boot-contained discovery runtime is staged')
     parser.add_argument('--expected-wpa-supplicant-sha256',
                         help='require this staged static ARM32 wpa_supplicant')
+    parser.add_argument('--require-wifi-profile', action='store_true',
+                        help='require the packaged /etc/wifi/wpa_supplicant.conf')
     parser.add_argument('--expected-tinyplay-sha256',
                         help='require this staged static ARM32 tinyplay')
     parser.add_argument('--expected-tinycap-sha256',
@@ -876,6 +916,7 @@ def main() -> None:
         'feature_policy': args.feature_policy,
         'update_channel': args.update_channel,
         'wpa_supplicant': args.expected_wpa_supplicant_sha256,
+        'wifi_profile_required': args.require_wifi_profile,
         'tinyplay': args.expected_tinyplay_sha256,
         'tinycap': args.expected_tinycap_sha256,
         'tinymix': args.expected_tinymix_sha256,
