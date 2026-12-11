@@ -117,8 +117,10 @@ radio_zigbee_port() {
 # write_status <state> <firmware> <message>
 write_status() {
     # Keep the file well under the UI's 2048 byte limit: drop quotes and
-    # backslashes, flatten control characters, cap the length.
-    message=$(printf '%s' "$3" | tr -d '"\\' | tr -c '[:print:]' ' ' | cut -c1-200)
+    # backslashes, flatten control characters, cap the length.  The device's
+    # BusyBox tr has no [:print:] class (it reads it as the letters [:print]),
+    # so name the printable ASCII range instead.
+    message=$(printf '%s' "$3" | tr -d '"\\' | tr -c ' -~' ' ' | cut -c1-200)
     if [ "$STOCK_OK" = 1 ]; then backup=true; else backup=false; fi
     if [ "$BRIDGE_UP" = 1 ]; then port=$ZPORT; else port=null; fi
     dir=$(dirname "$STATUS")

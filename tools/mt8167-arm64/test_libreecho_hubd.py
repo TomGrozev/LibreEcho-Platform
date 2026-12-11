@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import signal
 import socket
 import stat
@@ -439,6 +440,28 @@ class HubdTests(unittest.TestCase):
         data = json.loads(raw)
         self.assertLessEqual(len(data["message"]), 200)
         self.assertNotIn('"', data["message"])
+
+    @unittest.skipUnless(shutil.which("busybox"), "busybox is not installed")
+    def test_status_message_survives_busybox_applets(self):
+        # The device runs hubd under BusyBox, whose tr lacks [:print:].  Run
+        # write_status with only BusyBox applets on PATH and require the
+        # message text itself to come through, not just to be JSON-safe.
+        self.seed_backup()
+        self.settings(radio="off")
+        bin_dir = self.root / "bb"
+        bin_dir.mkdir()
+        busybox = shutil.which("busybox")
+        for applet in ("tr", "cut", "sed", "date", "dirname", "mkdir", "chmod",
+                       "mv", "rm", "cat", "printf", "grep"):
+            (bin_dir / applet).symlink_to(busybox)
+        text = SCRIPT.read_text().split('case "${1:-}" in')[0]
+        driver = self.root / "driver.sh"
+        driver.write_text(text + 'write_status off untouched "$MSG"\n')
+        env = self.env(MSG='radio is off; the "EFR32" is\tleft alone',
+                       PATH=str(bin_dir))
+        subprocess.run([busybox, "sh", str(driver)], env=env, check=True)
+        data = json.loads(self.status.read_bytes())
+        self.assertEqual(data["message"], "radio is off; the EFR32 is left alone")
 
     def test_part_files_are_ignored_and_dir_is_created_0700(self):
         import shutil
