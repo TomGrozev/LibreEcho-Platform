@@ -1315,20 +1315,24 @@ class RollbackFinalizationResumesAfterInterruption(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.fx = _BootWorkerFixture(self.tmp)
 
-    def assert_terminal_publication(self, markers: str, resumed: bool = True) -> None:
-        state = self.fx.read_update("state")
+    def assert_terminal_publication(self, markers: str, resumed: bool = True,
+                                    fx: "_BootWorkerFixture | None" = None) -> None:
+        # A subtest runs its own independent fixture, so the records asserted
+        # here are that fixture's, never the setUp fixture's.
+        fx = fx if fx is not None else self.fx
+        state = fx.read_update("state")
         self.assertEqual(state["schema"], "1")
         self.assertEqual(state["state"], "rolled-back")
         self.assertEqual(state["progress"], "100")
         self.assertEqual(state["detail"], ROLLBACK_SLOT)
-        check = self.fx.read_update("check-status")
+        check = fx.read_update("check-status")
         self.assertEqual(check["status"], "update-held-after-rollback")
         self.assertEqual(check["latest_version"], ROLLBACK_VERSION)
         # The rewrite keeps the rest of the check record.
         self.assertEqual(check["last_check_epoch"], "1")
         self.assertEqual(check["channel"], "dev")
-        self.assertFalse((self.fx.update / "state.tmp").exists())
-        self.assertFalse((self.fx.update / "check-status.tmp").exists())
+        self.assertFalse((fx.update / "state.tmp").exists())
+        self.assertFalse((fx.update / "check-status.tmp").exists())
         if resumed:
             self.assertIn(
                 f"ota-rollback-terminal-publication-resumed:{ROLLBACK_SLOT}", markers
@@ -2427,6 +2431,127 @@ class RollbackFinalizationResumesAfterInterruption(unittest.TestCase):
         self.assertTrue((self.fx.update / "feature-commit").is_file())
         self.assert_untouched_failed_candidate()
         self.assertFalse(self.fx.fallbacks.exists())
+
+    def test_an_ambiguous_live_slot_is_never_finalized(self) -> None:
+        # The rollback branch retires a transaction staged on a slot other than
+        # the one that booted, so a live record whose slot this boot cannot
+        # attribute must never be turned into a terminal state: there is no
+        # confirmed rollback behind it, and publishing would claim one.
+        for slot_value in ("c", ""):
+            with self.subTest(slot_value=slot_value):
+                tmp = Path(tempfile.mkdtemp(prefix="libreecho-boot-worker-"))
+                self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+                fx = _BootWorkerFixture(tmp)
+                fx.write_update(
+                    "pending",
+                    f"schema=2\ntransaction_id=deadbeef\nversion={ROLLBACK_VERSION}\n"
+                    f"slot={slot_value}\n",
+                )
+                fx.write_update(
+                    "feature-commit",
+                    "schema=2\nphase=prepared\ntransaction_id=deadbeef\n"
+                    f"version={ROLLBACK_VERSION}\nslot={slot_value}\n",
+                )
+                fx.write_update(
+                    "state",
+                    "schema=1\nstate=restarting\nprogress=0\n"
+                    "detail=health-confirm-failed:web-status\n",
+                )
+                fx.write_update(
+                    "check-status",
+                    "schema=1\nsource=github-releases\nchannel=dev\n"
+                    "status=reboot-pending\nsource_reachable=true\n"
+                    f"latest_version={ROLLBACK_VERSION}\nlast_check_epoch=1\n",
+                )
+                result = fx.boot()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("ota-health-slot-state-invalid:", fx.markers())
+                # Nothing was retired and nothing was published: the records
+                # are exactly as the boot found them.
+                self.assertTrue((fx.update / "pending").is_file())
+                self.assertTrue((fx.update / "feature-commit").is_file())
+                self.assertFalse((fx.update / "rolled-back").exists())
+                self.assertNotIn(
+                    "ota-rollback-terminal-publication-resumed", fx.markers()
+                )
+
+    def test_an_ambiguous_history_slot_is_refused_and_left_for_recovery(self) -> None:
+        # A history record whose slot is not one this image boots is not
+        # evidence this worker may act on.  The resume must refuse it without
+        # publishing or removing anything, on every boot, until the record
+        # names a slot again -- the residue behind it stays recoverable.
+        for slot_value in ("c", ""):
+            with self.subTest(slot_value=slot_value):
+                tmp = Path(tempfile.mkdtemp(prefix="libreecho-boot-worker-"))
+                self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+                fx = _BootWorkerFixture(tmp)
+                fx.seed_failed_candidate()
+                self.assertEqual(
+                    fx.boot(interrupt_at="staging").returncode, -signal.SIGKILL
+                )
+                fx.write_update(
+                    "rolled-back",
+                    f"schema=2\ntransaction_id=deadbeef\nversion={ROLLBACK_VERSION}\n"
+                    f"slot={slot_value}\n",
+                )
+                refused = fx.boot()
+                self.assertEqual(refused.returncode, 0, refused.stderr)
+                self.assertIn("ota-rollback-resume-evidence-invalid", fx.markers())
+                self.assertEqual(fx.read_update("state")["state"], "restarting")
+                self.assertEqual(
+                    fx.read_update("check-status")["status"], "reboot-pending"
+                )
+                self.assertTrue((fx.update / "staging").is_dir())
+                # Once the record names a slot again, the same boot finishes
+                # the finalization instead of refusing it forever.
+                fx.write_update(
+                    "rolled-back",
+                    f"schema=2\ntransaction_id=deadbeef\nversion={ROLLBACK_VERSION}\n"
+                    f"slot={ROLLBACK_SLOT}\n",
+                )
+                recovered = fx.boot()
+                self.assertEqual(recovered.returncode, 0, recovered.stderr)
+                self.assert_terminal_publication(fx.markers(), fx=fx)
+
+    def test_repeated_blocked_publications_stay_queued_until_the_records_land(self) -> None:
+        # One refusal per boot, not one per device: while the terminal records
+        # cannot be written, every boot re-queues the publication, and the
+        # cleanup behind it is not run a second time.  The first boot that can
+        # write finishes the finalization exactly once.
+        self.fx.seed_failed_candidate()
+        self.assertEqual(
+            self.fx.boot(interrupt_at="staging").returncode, -signal.SIGKILL
+        )
+        for _ in range(2):
+            (self.fx.update / "state.tmp").mkdir()
+            blocked = self.fx.boot()
+            self.assertEqual(blocked.returncode, 0, blocked.stderr)
+            self.assertIn(
+                "ota-rollback-terminal-publication-retry-queued", self.fx.markers()
+            )
+            # The staging cleanup ran exactly once: a blocked publication must
+            # not re-run the retirement on every retry either.
+            self.assertEqual(
+                self.fx.markers().count("ota-rollback-resume-staging-cleaned"), 1
+            )
+            # The occupied staging path is this boot's refusal, not a record:
+            # clear it so the next boot models a device that can write again
+            # instead of tripping over the previous iteration's blocker.
+            (self.fx.update / "state.tmp").rmdir()
+        # A boot that can write finishes the queued publication, once.
+        final = self.fx.boot()
+        self.assertEqual(final.returncode, 0, final.stderr)
+        # The first boot that can write the records lands them, once.
+        state = self.fx.read_update("state")
+        self.assertEqual(state["state"], "rolled-back")
+        self.assertEqual(state["progress"], "100")
+        self.assertEqual(state["detail"], ROLLBACK_SLOT)
+        check = self.fx.read_update("check-status")
+        self.assertEqual(check["status"], "update-held-after-rollback")
+        self.assertEqual(self.fx.markers().count(
+            "ota-rollback-terminal-publication-resumed"), 1
+        )
+        self.assertFalse(self.fx.reboots.exists())
 
 
 @unittest.skipUnless(os.path.exists(BUSYBOX), "busybox is required for the host fixture")
