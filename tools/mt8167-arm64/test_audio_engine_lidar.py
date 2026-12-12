@@ -180,6 +180,23 @@ def check_lidar_master_curve() -> None:
     assert(logical_master_raw(100) == 121);       /* -3 dB ceiling */
     for (i = 2; i <= 100; ++i)
         assert(logical_master_raw(i) >= logical_master_raw(i - 1));
+    /* Measure settled bass with the engine's actual master and EQ mapping. */
+    double last_power = 0.0;
+    for (i = 1; i <= 100; ++i) {
+        struct lidar_dsp chain;
+        int effective = speaker_volume_percent_for_mix(i, 32768, 1, 0);
+        double power = 0.0;
+        float amplitude = 128.0f * logical_master_gain(i) / 32768.0f;
+        lidar_dsp_init(&chain, effective);
+        for (int n = 0; n < 24000; ++n) {
+            float y = lidar_dsp_process_f(&chain,
+                amplitude * sinf(6.28318530718f * n / 1200.0f));
+            if (n >= 12000)
+                power += (double)y * y;
+        }
+        assert(power > 0.0 && power >= last_power * 0.999);
+        last_power = power;
+    }
     speaker_profile.lidar_chain = 0;
     assert(logical_master_raw(100) == 103);
 """
@@ -244,7 +261,9 @@ int main(void)
      * 2.5 kHz notch at the crossover, and the +6 dB broadband gain. */
     assert(fabs(tone_gain_db(100, 1000.0) - 6.5) < 1.0);
     assert(tone_gain_db(100, 2500.0) < tone_gain_db(100, 1000.0) - 8.0);
-    assert(tone_gain_db(50, 40.0) > tone_gain_db(100, 40.0) + 8.0);
+    assert(tone_gain_db(35, 40.0) > tone_gain_db(100, 40.0) + 8.0);
+    assert(fabs(tone_gain_db(60, 40.0) - 26.1) < 1.0);
+    assert(tone_gain_db(50, 40.0) > tone_gain_db(51, 40.0));
     assert(tone_gain_db(100, 40.0) > tone_gain_db(100, 1000.0) + 12.0);
     /* Unknown volume bypasses the equaliser; only the compressor's band
      * input gains (+3 dB more below 100 Hz) shape the response. */
@@ -253,7 +272,7 @@ int main(void)
 
     /* Protection: full-scale noise with the most bass lift never leaves
      * the PCM range by more than the limiter's attack overshoot. */
-    lidar_dsp_init(&d, 50);
+    lidar_dsp_init(&d, 35);
     for (n = 0; n < 96000; ++n) {
         float x, y;
 
@@ -268,7 +287,25 @@ int main(void)
 
     /* Non-finite input is dropped, not propagated. */
     assert(lidar_dsp_process_f(&d, NAN) == 0.0f);
-    assert(isfinite(lidar_dsp_process_f(&d, 1000.0f)));
+    assert(lidar_dsp_process_f(&d, INFINITY) == 0.0f);
+    peak = 0.0f;
+    for (n = 0; n < 4800; ++n) {
+        float y = lidar_dsp_process_f(&d, 128.0f * sinf(0.13f * n));
+        assert(isfinite(y));
+        if (n > 2400 && fabsf(y) > peak)
+            peak = fabsf(y);
+    }
+    assert(peak > 1.0f);
+
+    lidar_dsp_init(&d, 35);
+    lidar_dsp_set_volume(&d, 36);
+    assert(!d.volume_ramp_remaining);
+    lidar_dsp_set_volume(&d, 100);
+    lidar_dsp_set_volume(&d, 35);
+    lidar_dsp_set_volume(&d, 100);
+    for (n = 0; n < LIDAR_DSP_VOLUME_RAMP_FRAMES; ++n)
+        lidar_dsp_process_f(&d, 0.0f);
+    assert(!d.volume_ramp_remaining);
 
     /* A volume step crossfades instead of switching: on a steady low tone
      * no sample-to-sample jump exceeds a sine's own slope by much. */
@@ -278,14 +315,14 @@ int main(void)
         float y = lidar_dsp_process_f(&d, x);
 
         if (n == 24000)
-            lidar_dsp_set_volume(&d, 50);
+            lidar_dsp_set_volume(&d, 35);
         if (n > 12000 && fabsf(y - prev) > jump)
             jump = fabsf(y - prev);
         prev = y;
         i += d.volume_ramp_remaining > 0;
     }
     assert(i == LIDAR_DSP_VOLUME_RAMP_FRAMES);
-    assert(jump < 64.0f * 60.0f);
+    assert(jump < 32.0f);
     printf("ok\n");
     return 0;
 }

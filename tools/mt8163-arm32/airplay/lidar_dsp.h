@@ -36,10 +36,9 @@
 
 /*
  * Fixed topology: Fc and Q are shared by every step, gains vary per step.
- * Fitted to the stock small-signal response (rms error 0.12-0.13 dB, at most
- * 0.65 dB, 40 Hz-16 kHz, every step).  The 2.5 kHz Q 2.9 cut is the stock
- * curve's fixed notch at the crossover; the bass shelves carry stock's
- * low-volume bass lift (about +10 dB at 40 Hz from volume 100 to 50).
+ * The three anchor fits had 0.12-0.13 dB RMS error on the 40 Hz-16 kHz
+ * training grid, not across all volume settings. The notch is at 2.5 kHz;
+ * the quietest curve adds about 10 dB at 40 Hz over the loudest.
  */
 static const struct speaker_dsp_section lidar_eq_topology[LIDAR_DSP_EQ_SECTIONS] = {
 	{ SPEAKER_SHAPE_LOWSHELF,    132.0f, 0.90f, 0.0f },
@@ -50,8 +49,20 @@ static const struct speaker_dsp_section lidar_eq_topology[LIDAR_DSP_EQ_SECTIONS]
 	{ SPEAKER_SHAPE_HIGHSHELF,  6631.0f, 0.60f, 0.0f }
 };
 
-/* Stock "Volume Boundary": the first upper boundary selects the step. */
-static const float lidar_eq_volume[LIDAR_DSP_STEP_COUNT] = { 50.0f, 90.0f, 100.0f };
+/* Stock drops ~5 dB at 40 Hz at 51 and 91. Fade towards the next
+ * curve over the preceding 14 points so a half-dB master increment
+ * outweighs the bass cut. Give each plateau a single canonical value. */
+#define LIDAR_BLEND_WIDTH 14
+static inline int lidar_eq_volume(int v)
+{
+	if (v < 0)
+		return -1;
+	if (v <= 51 - LIDAR_BLEND_WIDTH)
+		return 51 - LIDAR_BLEND_WIDTH;
+	if (v >= 51 && v <= 91 - LIDAR_BLEND_WIDTH)
+		return 51;
+	return v >= 91 ? 91 : v;
+}
 
 static const float lidar_eq_gain_db[LIDAR_DSP_STEP_COUNT][LIDAR_DSP_EQ_SECTIONS] = {
 	{ +11.4f, +10.6f, -3.5f, +1.6f, -10.1f, +0.8f }, /* volume  50 */
@@ -76,7 +87,8 @@ struct lidar_dsp {
 static inline void lidar_dsp_design(struct speaker_dsp_biquad *eq, float *level,
 				    int *active, int volume_percent)
 {
-	int i, step;
+	int i, step, end;
+	float mix;
 
 	for (i = 0; i < LIDAR_DSP_EQ_SECTIONS; ++i) {
 		memset(&eq[i], 0, sizeof(eq[i]));
@@ -87,16 +99,18 @@ static inline void lidar_dsp_design(struct speaker_dsp_biquad *eq, float *level,
 	/* Unknown volume bypasses the equaliser, never the protection. */
 	if (volume_percent < 0)
 		return;
-	for (step = 0; step < LIDAR_DSP_STEP_COUNT - 1; ++step)
-		if ((float)volume_percent <= lidar_eq_volume[step])
-			break;
+	step = volume_percent <= 51 ? 0 : 1;
+	end = step == 0 ? 51 : 91;
+	mix = 1.0f - (float)(end - volume_percent) / LIDAR_BLEND_WIDTH;
 	for (i = 0; i < LIDAR_DSP_EQ_SECTIONS; ++i) {
 		struct speaker_dsp_section s = lidar_eq_topology[i];
 
-		s.gain_db = lidar_eq_gain_db[step][i];
+		s.gain_db = (1.0f - mix) * lidar_eq_gain_db[step][i] +
+			    mix * lidar_eq_gain_db[step + 1][i];
 		speaker_biquad_design(&eq[i], &s);
 	}
-	*level = powf(10.0f, lidar_eq_level_db[step] / 20.0f);
+	*level = powf(10.0f, ((1.0f - mix) * lidar_eq_level_db[step] +
+			       mix * lidar_eq_level_db[step + 1]) / 20.0f);
 	*active = 1;
 }
 
@@ -175,6 +189,7 @@ static inline float lidar_mbcl_process(struct speaker_mbcl *m, float sample)
 
 static inline void lidar_dsp_init(struct lidar_dsp *dsp, int volume_percent)
 {
+	volume_percent = lidar_eq_volume(volume_percent);
 	memset(dsp, 0, sizeof(*dsp));
 	lidar_dsp_design(dsp->eq, &dsp->level, &dsp->active, volume_percent);
 	dsp->volume_percent = volume_percent;
@@ -186,6 +201,7 @@ static inline void lidar_dsp_init(struct lidar_dsp *dsp, int volume_percent)
  * both filter histories and the shared dynamics (as speaker_dsp_set_volume). */
 static inline void lidar_dsp_set_volume(struct lidar_dsp *dsp, int volume_percent)
 {
+	volume_percent = lidar_eq_volume(volume_percent);
 	if (dsp->volume_ramp_remaining > 0) {
 		dsp->queued_volume_percent =
 			volume_percent == dsp->volume_percent ? -2 : volume_percent;
@@ -215,7 +231,12 @@ static inline float lidar_dsp_equalize(struct speaker_dsp_biquad *eq, float leve
 /* Wide PCM units in and out (32768 = 0 dBFS); the caller clamps to S16. */
 static inline float lidar_dsp_process_f(struct lidar_dsp *dsp, float sample)
 {
-	float x = lidar_dsp_equalize(dsp->eq, dsp->level, dsp->active, sample);
+	float x;
+
+	/* Do not let an invalid sample enter either recursive filter bank. */
+	if (!isfinite(sample))
+		return 0.0f;
+	x = lidar_dsp_equalize(dsp->eq, dsp->level, dsp->active, sample);
 
 	if (dsp->volume_ramp_remaining > 0) {
 		float next = lidar_dsp_equalize(dsp->next, dsp->next_level,
