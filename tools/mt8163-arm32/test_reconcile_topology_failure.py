@@ -39,9 +39,12 @@ class TopologyFailureTests(unittest.TestCase):
             started = Path(temporary) / 'started'
             logs = Path(temporary) / 'log'
             script = (
+                f'started="{started}"\n'
+                f'logs="{logs}"\n'
                 f'log() {{ printf \'%s\\n\' "$*" >>"{logs}"; }}\n'
                 'read_policy() { SERVICE_PROFILE=production; FEATURE_POLICY=preserve; }\n'
-                f'start_feature() {{ printf \'%s\\n\' "$1" >>"{started}"; }}\n'
+                f'start_feature() {{ printf \'%s\\n\' "$1" >>"{started}"; '
+                f'printf \'feature-start:%s\\n\' "$1" >>"{logs}"; }}\n'
                 f'preserve_failure_logs() {{ printf \'preserved:%s\\n\' "$1" >>"{logs}"; }}\n'
                 f'{stubs}\n{bodies}\n'
                 'reconcile\n'
@@ -89,7 +92,7 @@ class TopologyFailureTests(unittest.TestCase):
     def run_real_topology(self, ha_enabled: int, stop_fails: str = '',
                           esphomed_starts: bool = True) -> tuple:
         # The real reconcile_topology, with only the daemon control stubbed.
-        features = ('wakeword airplay2 tts' if ha_enabled
+        features = ('wakeword airplay2 tts assistant' if ha_enabled
                     else 'wakeword stt airplay2 tts assistant')
         start_rc = 0 if esphomed_starts else 1
         stubs = (
@@ -97,7 +100,8 @@ class TopologyFailureTests(unittest.TestCase):
             f'select_topology() {{ ha_enabled={ha_enabled}; '
             f'persisted_features="{features}"; return 0; }}\n'
             f'stop_service() {{ [ "$1" != "{stop_fails}" ]; }}\n'
-            f'start_daemon_service() {{ return {start_rc}; }}\n'
+            f'start_daemon_service() {{ printf \'daemon-start:%s\\n\' "$1" '
+            f'>>"$logs"; return {start_rc}; }}\n'
         )
         return self.run_script(stubs, ('reconcile_topology', 'reconcile'))
 
@@ -111,18 +115,31 @@ class TopologyFailureTests(unittest.TestCase):
         features, logs, rc = self.run_real_topology(1, stop_fails='agentd')
         self.assertEqual(features, ['airplay2', 'tts'])
         self.assertEqual(rc, 'rc=1')
+        self.assertIn('feature-reconcile-voice-feature-held:assistant', logs)
         self.assertNotIn('preserved:esphomed', logs)
+
+    def test_home_assistant_starts_agentd_after_esphomed(self) -> None:
+        # agentd is wanted in Home Assistant mode too: it owns the voice log
+        # and esphomed reports Home Assistant turns to it, so it starts as the
+        # assistant feature once esphomed is up.
+        features, logs, rc = self.run_real_topology(1)
+        self.assertEqual(features, ['wakeword', 'airplay2', 'tts', 'assistant'])
+        self.assertEqual(rc, 'rc=0')
+        self.assertLess(logs.index('daemon-start:esphomed'),
+                        logs.index('feature-start:assistant'))
+        self.assertIn('feature-services-reconciled', logs)
 
     def test_home_assistant_esphomed_start_failure_continues(self) -> None:
         features, logs, rc = self.run_real_topology(1, esphomed_starts=False)
-        self.assertEqual(features, ['wakeword', 'airplay2', 'tts'])
+        self.assertEqual(features, ['wakeword', 'airplay2', 'tts', 'assistant'])
         self.assertEqual(rc, 'rc=1')
         self.assertIn('preserved:esphomed', logs)
         self.assertIn('feature-services-continued-after-topology-failure', logs)
 
     def test_healthy_topologies_start_every_feature(self) -> None:
-        for ha_enabled, expected in ((1, ['wakeword', 'airplay2', 'tts']),
-                                     (0, self.ALL_FEATURES.split())):
+        for ha_enabled, expected in (
+                (1, ['wakeword', 'airplay2', 'tts', 'assistant']),
+                (0, self.ALL_FEATURES.split())):
             features, logs, rc = self.run_real_topology(ha_enabled)
             self.assertEqual(features, expected)
             self.assertEqual(rc, 'rc=0')

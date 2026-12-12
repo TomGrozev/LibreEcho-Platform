@@ -2574,8 +2574,8 @@ class PolicyTests(unittest.TestCase):
         self.assertIn('return "$failed"', source)
 
         order = (
-            'persisted_features="wakeword airplay2 tts"',
-            'persisted_features="airplay2 tts"',
+            'persisted_features="wakeword airplay2 tts assistant"',
+            'persisted_features="airplay2 tts assistant"',
             'persisted_features="wakeword stt airplay2 tts assistant"',
             'persisted_features="stt airplay2 tts assistant"',
         )
@@ -2668,9 +2668,21 @@ class PolicyTests(unittest.TestCase):
                     proc_lines.append(f"00000000: 00000002 00000000 00010000 0001 01 1 {socket_path}\n")
                 pidfile = var_run / f"libreecho-{service}.pid"
                 pidfile.write_text(f"{os.getpid()}\n")
-                stop_targets = f"'{pidfile}'"
+                start_line = f"printf '%s\\n' '{os.getpid()}' >'{pidfile}'"
+                stop_line = f"rm -f '{pidfile}'"
                 if socket_path is not None:
-                    stop_targets += f" '{socket_path}'"
+                    # A unix listener cannot be re-bound from the shell, so a
+                    # stop parks its path and a start restores it: a daemon
+                    # restarted by the same reconcile answers on its socket
+                    # again, as the real init scripts do.
+                    start_line = (
+                        f"if [ -e '{socket_path}.stopped' ]; then "
+                        f"mv -f '{socket_path}.stopped' '{socket_path}'; fi; "
+                    ) + start_line
+                    stop_line = (
+                        f"if [ -e '{socket_path}' ]; then "
+                        f"mv -f '{socket_path}' '{socket_path}.stopped'; fi; "
+                    ) + stop_line
                 script = init / f"libreecho-{service}.init"
                 script.write_text(
                     "#!/bin/sh\nset -eu\n"
@@ -2678,9 +2690,9 @@ class PolicyTests(unittest.TestCase):
                     f"state='{states / service}'\nactions='{actions}'\n"
                     'case "${1:-}" in\n'
                     '  start) printf "%s:start\\n" "${0##*/}" >>"$actions"; : >"$state"; '
-                    f"printf '%s\\n' '{os.getpid()}' >'{pidfile}' ;;\n"
-                    '  stop) printf "%s:stop\\n" "${0##*/}" >>"$actions"; rm -f "$state" '
-                    f"{stop_targets} ;;\n"
+                    f"{start_line} ;;\n"
+                    '  stop) printf "%s:stop\\n" "${0##*/}" >>"$actions"; rm -f "$state"; '
+                    f"{stop_line} ;;\n"
                     '  status) test -f "$state" ;;\n'
                     '  *) exit 2 ;;\nesac\n'
                 )
@@ -2838,6 +2850,8 @@ class PolicyTests(unittest.TestCase):
             subprocess.run(["sh", str(helper)], env=env, check=True)
             home_assistant_only_actions = actions.read_text().splitlines()
             # HA changes the voice topology, not shared playback ownership.
+            # agentd is still started: it owns the voice log, so it runs there
+            # as a voice-log-only daemon after esphomed.
             self.assertEqual(
                 home_assistant_only_actions,
                 [
@@ -2847,6 +2861,7 @@ class PolicyTests(unittest.TestCase):
                     "libreecho-waked.init:start",
                     "libreecho-airplayd.init:start",
                     "libreecho-ttsd.init:start",
+                    "libreecho-agentd.init:start",
                 ],
             )
             self.assertNotIn(
@@ -2879,6 +2894,7 @@ class PolicyTests(unittest.TestCase):
                     "libreecho-waked.init:start",
                     "libreecho-airplayd.init:start",
                     "libreecho-ttsd.init:start",
+                    "libreecho-agentd.init:start",
                 ],
             )
             # Home Assistant mode keeps ttsd (reminders and announce speak
@@ -2894,7 +2910,9 @@ class PolicyTests(unittest.TestCase):
             )
             self.assertNotIn("libreecho-ttsd.init:start", actions.read_text().splitlines())
             self.assertNotIn("libreecho-sttd.init:start", actions.read_text().splitlines())
-            self.assertNotIn("libreecho-agentd.init:start", actions.read_text().splitlines())
+            # The assistant payload is independent of TTS: agentd still starts
+            # for the voice log while the feature that failed is reported.
+            self.assertIn("libreecho-agentd.init:start", actions.read_text().splitlines())
             set_mounted("tts", True)
             # HA-off restores the saved Custom graph and never rewrites the
             # owner's selection; remote clients need no local STT/TTS model.

@@ -138,16 +138,21 @@ select_topology()
     fi
 
     if [ "$ha_enabled" -eq 1 ]; then
+        # agentd runs in both modes: in Home Assistant mode its init starts it
+        # as a voice-log-only daemon (no wake/STT/TTS/audio sockets), because
+        # agentd owns the voice log and esphomed reports Home Assistant turns
+        # to it.  It starts last, after esphomed, which queues its agent jobs
+        # and tolerates a socket that is not up yet.
         case "$FEATURE_POLICY" in
             preserve|community-noncommercial)
-                persisted_features="wakeword airplay2 tts"
+                persisted_features="wakeword airplay2 tts assistant"
                 ;;
             redistributable)
                 log feature-reconcile-home-assistant-requires-wakeword
                 return 1
                 ;;
             *)
-                persisted_features="airplay2 tts"
+                persisted_features="airplay2 tts assistant"
                 ;;
         esac
     else
@@ -377,6 +382,10 @@ reconcile_topology()
     if [ "$ha_enabled" -eq 1 ]; then
         # ttsd stays wanted in Home Assistant mode: timerd reminders and the
         # esphomed announce action speak through the local TTS socket.
+        # agentd is stopped only to clear a local-mode instance still holding
+        # the voice pipeline; the assistant feature starts it again below as a
+        # voice-log-only daemon.  Done before esphomed so the restarted agentd
+        # has an esphomed to receive its reports.
         stop_service agentd "$RUN_ROOT/libreecho/agent.sock" || return 1
         stop_service sttd "$RUN_ROOT/libreecho/stt.sock" || return 1
         start_daemon_service esphomed || { preserve_failure_logs esphomed; return 2; }
