@@ -42,6 +42,9 @@
 #include "speaker_tone.h"
 #include "speaker_boost.h"
 #include "music_avl.h"
+#ifdef LIBREECHO_TARGET_LIDAR
+#include "lidar_dsp.h"
+#endif
 
 #define DEFAULT_ROOT "/run/libreecho-audio"
 #define AIRPLAY_ACTIVE_FILE "airplay.active"
@@ -821,8 +824,9 @@ static struct speaker_profile speaker_profile = {
 static int chain_output_latency_us(const struct speaker_profile *profile)
 {
 #ifdef LIBREECHO_TARGET_LIDAR
-	/* The Lidar path has no software DSP, but its amplifier/BQ delay has not
-	 * been measured yet; -1 keeps Sendspin timing uncalibrated. */
+	/* The Lidar chain (lidar_dsp.h, IIR only, no lookahead) adds no
+	 * buffering, but the amplifier/BQ delay has not been measured yet; -1
+	 * keeps Sendspin timing uncalibrated. */
 	if (profile->lidar_chain)
 		return -1;
 #endif
@@ -2373,6 +2377,10 @@ static int32_t mix_reply_frame(const struct source_bus *sources, size_t frame)
  */
 static struct biscuit_dsp biscuit_storage;
 static struct biscuit_dsp *biscuit_chain;
+#ifdef LIBREECHO_TARGET_LIDAR
+/* Lidar speaker EQ + MBCL; used whenever speaker_profile.lidar_chain is set. */
+static struct lidar_dsp lidar_storage;
+#endif
 
 static int read_small_file(const char *path, char *text, size_t size)
 {
@@ -3044,7 +3052,7 @@ static void render_period(struct source_bus *sources,
 
 #ifdef LIBREECHO_TARGET_LIDAR
 			if (speaker_profile.lidar_chain)
-				y = wide;
+				y = lidar_dsp_process_f(&lidar_storage, wide);
 			else
 #endif
 			if (biscuit_chain)
@@ -3072,11 +3080,13 @@ static void render_period(struct source_bus *sources,
 		 * protection, then the +3 dB trim and final PCM safety limiter. */
 #ifdef LIBREECHO_TARGET_LIDAR
 		if (speaker_profile.lidar_chain) {
-			if (mixed > 32767)
-				mixed = 32767;
-			else if (mixed < -32767)
-				mixed = -32767;
-			rendered = (int16_t)mixed;
+			float y = lidar_dsp_process_f(&lidar_storage, (float)mixed);
+
+			if (y > 32767.0f)
+				y = 32767.0f;
+			else if (y < -32767.0f)
+				y = -32767.0f;
+			rendered = (int16_t)lrintf(y);
 		} else
 #endif
 		if (biscuit_chain) {
@@ -3098,11 +3108,10 @@ static void render_period(struct source_bus *sources,
  * curve upward, so full-scale pre-DSP gain is no longer reachable.  Logical
  * zero remains mute in the callers.
  *
- * Lidar has no software DSP behind the master, so the MT8163 cap is pure
- * loss there: its curve keeps the -60 dB floor and the same shape but tops
- * out at -3 dB (raw 121), leaving headroom because nothing limits the PCM
- * before the DAC.  With LO Driver Gain at 0 dB that sits 3 dB under the
- * stock speaker maximum. */
+ * Lidar keeps the -60 dB floor and the same shape but tops out at -3 dB
+ * (raw 121).  Its chain (lidar_dsp.h) has the stock small-signal gain and
+ * its own compressor/limiter, so with LO Driver Gain at 0 dB the maximum
+ * sits 3 dB under the stock speaker maximum. */
 #ifdef LIBREECHO_TARGET_LIDAR
 #define LOGICAL_MASTER_FLOOR_RAW 7
 #define LOGICAL_MASTER_TOP_RAW 103
@@ -3241,6 +3250,11 @@ static int prepare_initial_period(struct source_bus *sources, const char *root,
 			speaker_volume_percent(sources, master_volume));
 		biscuit_dsp_configure(biscuit_chain, speaker_profile.bass_makeup_db);
 	}
+#ifdef LIBREECHO_TARGET_LIDAR
+	if (speaker_profile.lidar_chain)
+		lidar_dsp_init(&lidar_storage,
+			speaker_volume_percent(sources, master_volume));
+#endif
 	apply_owner_settings(root, speaker);
 	*master_gain = logical_master_gain(master_volume);
 	(void)sendspin_stage(&g_sendspin);
@@ -3423,6 +3437,11 @@ static int play_partial_tail(struct source_bus *sources, struct pcm *pcm,
 	if (biscuit_chain)
 		biscuit_dsp_set_volume(biscuit_chain,
 			speaker_volume_percent(sources, master));
+#ifdef LIBREECHO_TARGET_LIDAR
+	if (speaker_profile.lidar_chain)
+		lidar_dsp_set_volume(&lidar_storage,
+			speaker_volume_percent(sources, master));
+#endif
 	(void)sendspin_stage(&g_sendspin);
 	render_period(sources, g_sendspin.stage, g_sendspin.stage_frames, output,
 		      dynamics, speaker, logical_master_gain(master), master_gain);
@@ -3936,6 +3955,11 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 			if (biscuit_chain)
 				biscuit_dsp_set_volume(biscuit_chain,
 					speaker_volume_percent(sources, master));
+#ifdef LIBREECHO_TARGET_LIDAR
+			if (speaker_profile.lidar_chain)
+				lidar_dsp_set_volume(&lidar_storage,
+					speaker_volume_percent(sources, master));
+#endif
 			(void)poll_owner_settings(root, &speaker);
 			(void)sendspin_stage(&g_sendspin);
 			render_period(sources, g_sendspin.stage,
