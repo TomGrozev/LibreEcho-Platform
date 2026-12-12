@@ -650,7 +650,9 @@ class RadarTreeDiffTests(unittest.TestCase):
     # longer stops the persisted features (a failed stop of the other voice
     # graph holds wakeword/stt/assistant), and start-failure copies on /data
     # are capped, private and sanitised.
-    PINNED_COMMIT = {'usr/local/sbin/libreecho-reconcile-features': 'fe0dfd8130174b564c18313111013b55ced168c8'}
+    # Re-reviewed for the voice log (Lidar port #47): Home Assistant mode starts
+    # the assistant feature, whose agentd runs for the voice log only.
+    PINNED_COMMIT = {'usr/local/sbin/libreecho-reconcile-features': '46f33438d5ed183dc19899de7af859f881ba9af3'}
 
     @staticmethod
     def tree(stage):
