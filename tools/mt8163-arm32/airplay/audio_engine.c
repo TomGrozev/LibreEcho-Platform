@@ -411,7 +411,8 @@ static void sendspin_close_timing(struct sendspin_state *sp)
  * predecessor tail still draining after a successor OPEN can never be
  * published as the successor's valid horizon.  A query that cannot be
  * produced re-asserts explicit INVALID rather than leaving an earlier
- * calibrated VALID observation standing.
+ * calibrated VALID observation standing.  A chain whose output latency is
+ * unmeasured publishes its anchored finish as UNCALIBRATED, never as VALID.
  */
 static void sendspin_publish_progress(struct sendspin_state *sp)
 {
@@ -443,6 +444,14 @@ static void sendspin_publish_progress(struct sendspin_state *sp)
         (void)le_audio_sink_note_timing(sp->sink, sp->epoch, sp->generation,
                                         LE_AUDIO_SINK_PROGRESS_TIMING_VALID,
                                         progress.source_finish_us);
+    else if (live_identity && progress.source_finish_uncalibrated)
+        /* Same anchor, unmeasured chain latency treated as zero: a real
+         * finish the companion can report instead of stamping its own clock
+         * at poll time.  Deliberately not VALID. */
+        (void)le_audio_sink_note_timing(
+            sp->sink, sp->epoch, sp->generation,
+            LE_AUDIO_SINK_PROGRESS_TIMING_UNCALIBRATED,
+            progress.source_finish_us);
     else if (progress.status == LE_AUDIO_TIMING_ERR_XRUN ||
              progress.status == LE_AUDIO_TIMING_ERR_RECONCILE)
         (void)le_audio_sink_note_timing(sp->sink, sp->epoch, sp->generation,
@@ -816,7 +825,8 @@ static struct speaker_profile speaker_profile = {
  * clicks each: biscuit (Echo Dot) 5.58-5.66 ms, radar_puffin (Echo 2nd gen,
  * 0.14.5 kernel) 2.97-3.11 ms.  A new chain must be measured before it gets
  * a value; until then a negative latency keeps Sendspin timing uncalibrated,
- * so it fails closed.
+ * so its finish is published anchored to the hardware sample with this delay
+ * omitted, never as a calibrated horizon.
  */
 #define BISCUIT_OUTPUT_LATENCY_US 5620
 #define RADAR_PUFFIN_OUTPUT_LATENCY_US 3040
@@ -3817,8 +3827,9 @@ static int run_engine(const char *root, unsigned int card, unsigned int device)
 		airplay_delay_publish(NULL, sources);
 		/* The clock domain is declared only because the PCM was opened
 		 * monotonic.  A chain without a measured output latency stays
-		 * uncalibrated, so its finish estimates remain invalid (fail
-		 * closed). */
+		 * uncalibrated: its finish estimates are published anchored to
+		 * the hardware sample with that latency treated as zero, never
+		 * as a calibrated horizon. */
 		{
 			struct le_audio_timing_config timing_config;
 			int latency_us = chain_output_latency_us(&speaker_profile);

@@ -138,6 +138,9 @@ struct pcm {
 
 static unsigned int fake_avail;
 static int fake_ts_valid = 1;
+/* Backdate the reported hardware sample by this much, so the sample instant
+ * differs from the poll instant the way a real backend's timestamp does. */
+static unsigned int fake_ts_lag_us;
 /*
  * Write scripts:
  *   0 full accept, 1 positive-short chain (partial, 0, rest),
@@ -210,6 +213,16 @@ int pcm_get_htimestamp(struct pcm *pcm, unsigned int *avail,
     if (fake_ts_valid) {
         if (clock_gettime(CLOCK_MONOTONIC, timestamp) != 0)
             return -1;
+        if (fake_ts_lag_us != 0u) {
+            long lag_ns = (long)fake_ts_lag_us * 1000L;
+
+            if (timestamp->tv_nsec < lag_ns) {
+                timestamp->tv_nsec += 1000000000L - lag_ns;
+                timestamp->tv_sec -= 1;
+            } else {
+                timestamp->tv_nsec -= lag_ns;
+            }
+        }
     } else {
         timestamp->tv_sec = 0;
         timestamp->tv_nsec = 0;
@@ -285,6 +298,7 @@ static void reset_fake_pcm(void)
 {
     fake_avail = 0u;
     fake_ts_valid = 1;
+    fake_ts_lag_us = 0u;
     fake_write_mode = 0;
     fake_write_errno = 0;
     fake_write_calls = 0;
@@ -1076,15 +1090,74 @@ int main(int argc, char **argv)
               p6.finish_us == 0u,
               "invalid sample published a valid timing horizon");
 
-        /* Production stays invalid even with a real fresh sample, because the
-         * latency constant is uncalibrated. */
-        reset_fake_pcm();
-        fake_avail = pcm_get_buffer_size(pcm);
-        sendspin_publish_progress(&g_sendspin);
-        check(le_audio_sink_get_progress(sink, &p6) == LE_AUDIO_SINK_OK &&
-              (p6.flags & LE_AUDIO_SINK_PROGRESS_TIMING_VALID) == 0u &&
-              p6.finish_us == 0u,
-              "uncalibrated production fabricated a calibrated finish");
+        /* An unmeasured chain publishes its anchored estimate as
+         * UNCALIBRATED with a real finish, never as VALID or INVALID, and the
+         * finish follows the reported hardware sample rather than the instant
+         * the poll ran: the companion derives its played-at value from it, so
+         * a lagging sample must not add the poll's own latency. */
+        {
+            struct le_audio_timing *unc;
+            struct le_audio_timing *saved = g_sendspin.timing;
+            struct le_audio_timing_config unc_config;
+            struct le_audio_sink_progress pstale;
+            struct timespec poll_now;
+            uint64_t now_us;
+            uint32_t gen;
+
+            open_generation(&g_sendspin, argv[1], g_sendspin.generation + 1u);
+            gen = g_sendspin.generation;
+            memset(&unc_config, 0, sizeof(unc_config));
+            unc_config.pcm = pcm;
+            unc_config.rate = DEFAULT_RATE;
+            unc_config.buffer_frames = 0u;
+            unc_config.clock = LE_AUDIO_TIMING_CLOCK_MONOTONIC;
+            unc_config.output_latency_us = 0u;
+            unc_config.latency_calibrated = 0;
+            unc = le_audio_timing_create(&unc_config);
+            check(unc != NULL, "stale-poll timing create failed");
+            g_sendspin.timing = unc;
+            check(submit_timing(unc, epoch, gen, 0u, 2048u, 0) ==
+                  LE_AUDIO_TIMING_OK, "stale-poll timing submit failed");
+
+            /* The playhead sits exactly on the source endpoint, so the
+             * anchored finish is the sample instant itself. */
+            reset_fake_pcm();
+            fake_avail = pcm_get_buffer_size(pcm);
+            fake_ts_lag_us = 100000u;    /* sample 100 ms before this poll */
+            sendspin_publish_progress(&g_sendspin);
+            check(clock_gettime(CLOCK_MONOTONIC, &poll_now) == 0,
+                  "stale-poll clock failed");
+            now_us = (uint64_t)poll_now.tv_sec * 1000000u +
+                     (uint64_t)poll_now.tv_nsec / 1000u;
+            check(le_audio_sink_get_progress(sink, &pstale) == LE_AUDIO_SINK_OK &&
+                  (pstale.flags & LE_AUDIO_SINK_PROGRESS_TIMING_UNCALIBRATED) != 0u &&
+                  (pstale.flags & LE_AUDIO_SINK_PROGRESS_TIMING_VALID) == 0u &&
+                  (pstale.flags & LE_AUDIO_SINK_PROGRESS_TIMING_INVALID) == 0u &&
+                  pstale.finish_us != 0u,
+                  "uncalibrated production did not publish its anchored finish");
+            check(pstale.finish_us + 100000u <= now_us,
+                  "published finish was stamped at the poll instant, not the sample");
+            check(now_us - pstale.finish_us <= 200000u,
+                  "published finish is not near the reported hardware sample");
+
+            /* The same finish follows a sample reported at the poll instant
+             * forward to it: the lag, not the poll, moved the estimate. */
+            fake_ts_lag_us = 0u;
+            sendspin_publish_progress(&g_sendspin);
+            check(clock_gettime(CLOCK_MONOTONIC, &poll_now) == 0,
+                  "fresh-sample clock failed");
+            now_us = (uint64_t)poll_now.tv_sec * 1000000u +
+                     (uint64_t)poll_now.tv_nsec / 1000u;
+            check(le_audio_sink_get_progress(sink, &pstale) == LE_AUDIO_SINK_OK &&
+                  (pstale.flags & LE_AUDIO_SINK_PROGRESS_TIMING_UNCALIBRATED) != 0u &&
+                  (pstale.flags & LE_AUDIO_SINK_PROGRESS_TIMING_VALID) == 0u &&
+                  pstale.finish_us != 0u &&
+                  now_us - pstale.finish_us <= 50000u,
+                  "fresh sample did not move the anchored finish to the sample");
+
+            g_sendspin.timing = saved;
+            le_audio_timing_destroy(unc);
+        }
 
         /* A stale query after a valid calibrated snapshot must clear it. */
         {
@@ -2701,9 +2774,10 @@ static void scen_finish(const char *base)
               "finish: physical completion did not stop at the exact source tail");
         check(played == 512u,
               "finish: playhead did not reach the exact FINISH tail");
-        /* The speaker chain's measured output latency calibrates timing:
-         * a measured chain publishes a VALID finish, an unmeasured one
-         * fails closed.  The driver names the expectation per target. */
+        /* The speaker chain's measured output latency calibrates timing: a
+         * measured chain publishes a VALID finish, an unmeasured one publishes
+         * its anchored estimate as UNCALIBRATED.  The driver names the
+         * expectation per target. */
         {
             const char *expect = getenv("LE_EXPECT_SENDSPIN_TIMING");
             uint32_t flags = le_audio_sink_get_u32(prog + 12);
@@ -2714,10 +2788,15 @@ static void scen_finish(const char *base)
                 check((flags & LE_AUDIO_SINK_PROGRESS_TIMING_VALID) != 0u &&
                       finish_us != 0u,
                       "finish: measured chain did not publish VALID timing");
+            else if (expect && strcmp(expect, "uncalibrated") == 0)
+                check((flags & LE_AUDIO_SINK_PROGRESS_TIMING_UNCALIBRATED) != 0u &&
+                      (flags & LE_AUDIO_SINK_PROGRESS_TIMING_VALID) == 0u &&
+                      finish_us != 0u,
+                      "finish: unmeasured chain did not publish its anchored finish");
             else if (expect)
                 check((flags & LE_AUDIO_SINK_PROGRESS_TIMING_VALID) == 0u &&
                       finish_us == 0u,
-                      "finish: unmeasured chain published a finish estimate");
+                      "finish: invalid chain published a finish estimate");
         }
     }
 }
@@ -4333,11 +4412,13 @@ def run_loop_for_target(loop_binary: Path, root: Path, target: str,
         platform_targets.audio_profile_bytes(target))
     loop_base = root / "loop" / target
     loop_base.mkdir(parents=True, exist_ok=True)
-    # Only chains with a measured output latency may publish VALID timing.
+    # A measured chain publishes VALID timing; an unmeasured one publishes its
+    # anchored estimate as UNCALIBRATED.
     measured = {"biscuit", "radar_puffin"}
     loop_env = dict(env, LE_AUDIO_ENGINE_SENDSPIN_PROFILE_DIR=str(profile_dir),
                     LE_EXPECT_SENDSPIN_TIMING=(
-                        "valid" if audio["speaker_chain"] in measured else "invalid"))
+                        "valid" if audio["speaker_chain"] in measured
+                        else "uncalibrated"))
     proc = subprocess.run([str(loop_binary), str(loop_base)], timeout=180,
                           env=loop_env, capture_output=True, text=True)
     sys.stdout.write(proc.stdout)

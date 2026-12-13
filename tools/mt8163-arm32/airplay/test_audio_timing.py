@@ -748,24 +748,57 @@ int main(void)
     }
     le_audio_timing_destroy(t2);
 
-    /* 31: an uncalibrated latency keeps the sample but refuses every finish. */
+    /* 31: an uncalibrated latency still publishes a finish anchored to the
+     *     hardware sample, with the unmeasured output latency at zero, and
+     *     never claims the calibrated state. */
     t2 = mk_timing(0);
     CHECK(t2 != NULL, 31);
     {
         uint64_t finish = 123u;
 
         CHECK(do_submit(t2, 0u, 100u, 0, 1u) == LE_AUDIO_TIMING_OK, 31);
-        set_depth(0u);
+        /* Playhead 50, source endpoint 100: 50 frames of span to extrapolate. */
+        set_depth(50u);
         ts_now_minus_us(1000u);
+        expected = ts_us();
         CHECK(le_audio_timing_progress(t2, &progress) == LE_AUDIO_TIMING_OK, 31);
         CHECK(progress.valid && !progress.finish_valid &&
                   !progress.source_finish_valid, 31);
-        CHECK(progress.finish_us == 0u && progress.source_finish_us == 0u, 31);
+        CHECK(progress.finish_us == 0u, 31);
+        CHECK(progress.source_finish_uncalibrated, 31);
+        CHECK(progress.source_finish_us ==
+                  expected + (50u * 1000000u) / 48000u, 31);
         CHECK(le_audio_timing_finish_us(t2, 100u, &finish) ==
                   LE_AUDIO_TIMING_ERR_INVALID, 31);
         CHECK(finish == 123u, 31);
         CHECK(le_audio_timing_source_finish_us(t2, &finish) ==
                   LE_AUDIO_TIMING_ERR_INVALID, 31);
+        CHECK(finish == 123u, 31);
+        CHECK(le_audio_timing_source_finish_uncalibrated_us(t2, &finish) ==
+                  LE_AUDIO_TIMING_OK, 31);
+        CHECK(finish == progress.source_finish_us, 31);
+    }
+    le_audio_timing_destroy(t2);
+
+    /* 33: a calibrated chain publishes the measured-latency finish and never
+     *     the uncalibrated estimate. */
+    t2 = mk_timing(1);
+    CHECK(t2 != NULL, 33);
+    {
+        uint64_t finish = 123u;
+
+        CHECK(do_submit(t2, 0u, 100u, 0, 1u) == LE_AUDIO_TIMING_OK, 33);
+        set_depth(50u);
+        ts_now_minus_us(1000u);
+        expected = ts_us();
+        CHECK(le_audio_timing_progress(t2, &progress) == LE_AUDIO_TIMING_OK, 33);
+        CHECK(progress.source_finish_valid &&
+                  !progress.source_finish_uncalibrated, 33);
+        CHECK(progress.source_finish_us ==
+                  expected + (50u * 1000000u) / 48000u + 1500u, 33);
+        CHECK(le_audio_timing_source_finish_uncalibrated_us(t2, &finish) ==
+                  LE_AUDIO_TIMING_ERR_INVALID, 33);
+        CHECK(finish == 123u, 33);
     }
     le_audio_timing_destroy(t2);
 

@@ -90,6 +90,7 @@ MAX_CAPACITY = 4096
 FLAG_TIMING_VALID = 0x1
 FLAG_TIMING_ERROR = 0x2
 FLAG_TIMING_INVALID = 0x4
+FLAG_TIMING_UNCALIBRATED = 0x8
 OPEN_READY = 0x1
 RESET_HORIZON_VALID = 0x1
 
@@ -283,7 +284,7 @@ int main(int argc, char **argv)
                                     LE_AUDIO_SINK_PROGRESS_TIMING_VALID,
                                     999u) == LE_AUDIO_SINK_ERR_STALE_GENERATION,
           "stale-generation timing accepted");
-    check(le_audio_sink_note_timing(sink, epoch, 1, 0x8u, 999u) ==
+    check(le_audio_sink_note_timing(sink, epoch, 1, 0x10u, 999u) ==
           LE_AUDIO_SINK_ERR_RESERVED, "reserved timing flags accepted");
     check(le_audio_sink_get_progress(sink, &progress) == LE_AUDIO_SINK_OK &&
           (progress.flags & LE_AUDIO_SINK_PROGRESS_TIMING_INVALID) != 0 &&
@@ -299,6 +300,16 @@ int main(int argc, char **argv)
           (progress.flags & LE_AUDIO_SINK_PROGRESS_TIMING_INVALID) == 0 &&
           progress.finish_us == 4242u,
           "valid timing not published");
+    check(le_audio_sink_note_timing(sink, epoch, 1,
+                                    LE_AUDIO_SINK_PROGRESS_TIMING_UNCALIBRATED,
+                                    5151u) == LE_AUDIO_SINK_OK,
+          "uncalibrated timing rejected");
+    check(le_audio_sink_get_progress(sink, &progress) == LE_AUDIO_SINK_OK &&
+          (progress.flags & LE_AUDIO_SINK_PROGRESS_TIMING_UNCALIBRATED) != 0 &&
+          (progress.flags & LE_AUDIO_SINK_PROGRESS_TIMING_VALID) == 0 &&
+          (progress.flags & LE_AUDIO_SINK_PROGRESS_TIMING_INVALID) == 0 &&
+          progress.finish_us == 5151u,
+          "uncalibrated timing not published with its finish");
     check(le_audio_sink_note_timing(sink, epoch, 1,
                                     LE_AUDIO_SINK_PROGRESS_TIMING_ERROR,
                                     4242u) == LE_AUDIO_SINK_OK,
@@ -608,12 +619,16 @@ int main(int argc, char **argv)
     struct le_audio_sink_config config;
     struct le_audio_sink *sink;
     uint64_t publish_finish = 0;
+    uint32_t publish_flags = LE_AUDIO_SINK_PROGRESS_TIMING_VALID;
     int published = 0;
 
     if (argc < 3)
         return 2;
     if (argc >= 4)
         publish_finish = (uint64_t)strtoull(argv[3], NULL, 10);
+    if (argc >= 5 &&
+        strcmp(argv[4], "uncalibrated") == 0)
+        publish_flags = LE_AUDIO_SINK_PROGRESS_TIMING_UNCALIBRATED;
     memset(&config, 0, sizeof(config));
     config.socket_path = argv[1];
     config.capacity_frames = (uint32_t)strtoul(argv[2], NULL, 10);
@@ -631,9 +646,10 @@ int main(int argc, char **argv)
     while (!stopping) {
         if (le_audio_sink_service(sink) < 0)
             break;
-        /* Test-only: when asked, publish one verified timing observation for
-         * the first live generation so the wire PROGRESS path can be asserted.
-         * This exercises the real engine->sink publication API, not a stub. */
+        /* Test-only: when asked, publish one timing observation with the
+         * selected flag for the first live generation so the wire PROGRESS
+         * path can be asserted.  This exercises the real engine->sink
+         * publication API, not a stub. */
         if (publish_finish != 0 && !published) {
             struct le_audio_sink_progress progress;
 
@@ -642,8 +658,7 @@ int main(int argc, char **argv)
                 progress.active &&
                 le_audio_sink_note_timing(
                     sink, progress.epoch, progress.generation,
-                    LE_AUDIO_SINK_PROGRESS_TIMING_VALID,
-                    publish_finish) == LE_AUDIO_SINK_OK)
+                    publish_flags, publish_finish) == LE_AUDIO_SINK_OK)
                 published = 1;
         }
         usleep(500);
@@ -1245,41 +1260,58 @@ def main():
                 process.kill()
                 process.wait(timeout=3)
 
-        # Wire-level timing publication: an engine-side verified observation
-        # for the live generation must appear in PROGRESS (TIMING_VALID plus
-        # the finish horizon) without changing the payload layout, and must not
-        # be reported as TIMING_INVALID.
+        # Wire-level timing publication: an engine-side observation for the
+        # live generation must appear in PROGRESS with exactly the timing bit
+        # the publisher selected and the finish horizon, without changing the
+        # payload layout.  The uncalibrated form carries its finish too and is
+        # never reported as TIMING_VALID or TIMING_INVALID.
         timing_finish = 987654321
-        timing_socket = root / "timing.sock"
-        timing_process = subprocess.Popen(
-            [str(server), str(timing_socket), str(MAX_CAPACITY),
-             str(timing_finish)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        try:
-            wait_ready(timing_process)
-            client = Client(str(timing_socket))
-            reply = client.request(TYPE_OPEN, open_payload(1))
-            assert reply["type"] == TYPE_OPEN_ACK and reply["status"] == OK, reply
-            epoch = reply["epoch"]
-            deadline = time.monotonic() + 3.0
-            while True:
-                reply = client.request(
-                    TYPE_PROGRESS_REQ, progress_req_payload(epoch, 1))
-                assert reply["type"] == TYPE_PROGRESS, reply
-                if reply["pflags"] & FLAG_TIMING_VALID:
-                    break
-                if time.monotonic() > deadline:
-                    raise AssertionError("timing never published: %r" % reply)
-                time.sleep(0.01)
-            assert reply["pflags"] & FLAG_TIMING_INVALID == 0, reply
-            assert reply["finish_us"] == timing_finish, reply
-        finally:
-            timing_process.terminate()
+        for mode, expected_flag in (
+                ("valid", FLAG_TIMING_VALID),
+                ("uncalibrated", FLAG_TIMING_UNCALIBRATED)):
+            timing_socket = root / ("timing-%s.sock" % mode)
+            argv = [str(server), str(timing_socket), str(MAX_CAPACITY),
+                    str(timing_finish)]
+            if mode == "uncalibrated":
+                argv.append(mode)
+            timing_process = subprocess.Popen(
+                argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True)
             try:
-                timing_process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                timing_process.kill()
-                timing_process.wait(timeout=3)
+                wait_ready(timing_process)
+                client = Client(str(timing_socket))
+                reply = client.request(TYPE_OPEN, open_payload(1))
+                assert reply["type"] == TYPE_OPEN_ACK and \
+                    reply["status"] == OK, reply
+                epoch = reply["epoch"]
+                deadline = time.monotonic() + 3.0
+                while True:
+                    reply = client.request(
+                        TYPE_PROGRESS_REQ, progress_req_payload(epoch, 1))
+                    assert reply["type"] == TYPE_PROGRESS, reply
+                    if reply["pflags"] & expected_flag:
+                        break
+                    if time.monotonic() > deadline:
+                        raise AssertionError(
+                            "%s timing never published: %r" % (mode, reply))
+                    time.sleep(0.01)
+                if expected_flag == FLAG_TIMING_UNCALIBRATED:
+                    assert reply["pflags"] & FLAG_TIMING_VALID == 0, reply
+                else:
+                    assert reply["pflags"] & FLAG_TIMING_UNCALIBRATED == 0, \
+                        reply
+                assert reply["pflags"] & FLAG_TIMING_INVALID == 0, reply
+                assert reply["pflags"] & FLAG_TIMING_ERROR == 0, reply
+                assert reply["finish_us"] == timing_finish, reply
+                assert reply["reserved2"] == 0, reply
+                client.close()
+            finally:
+                timing_process.terminate()
+                try:
+                    timing_process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    timing_process.kill()
+                    timing_process.wait(timeout=3)
     print("test_audio_sink: compiled C sink ABI, bounded queue and socket PASS")
 
 

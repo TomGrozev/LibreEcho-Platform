@@ -254,17 +254,21 @@ static int require_active(const struct le_audio_sink *sink, uint32_t epoch,
 }
 
 /* Effective timing flags for the reported generation: exactly one of the
- * three PROGRESS bits, defaulting to explicit invalid (fail closed). */
+ * four PROGRESS bits, defaulting to explicit invalid (fail closed). */
 static uint32_t effective_timing_flags(const struct le_audio_sink *sink)
 {
     return sink->timing_flags ? sink->timing_flags
                               : LE_AUDIO_SINK_PROGRESS_TIMING_INVALID;
 }
 
-/* finish_us is published only when the timing is genuinely valid. */
+/* finish_us is published only under a timing bit that actually carries a
+ * finish: a calibrated horizon, or the anchored estimate of an unmeasured
+ * chain. */
 static uint64_t effective_timing_finish_us(const struct le_audio_sink *sink)
 {
-    return (effective_timing_flags(sink) & LE_AUDIO_SINK_PROGRESS_TIMING_VALID)
+    return (effective_timing_flags(sink) &
+            (LE_AUDIO_SINK_PROGRESS_TIMING_VALID |
+             LE_AUDIO_SINK_PROGRESS_TIMING_UNCALIBRATED))
                ? sink->timing_finish_us
                : 0u;
 }
@@ -1121,21 +1125,25 @@ int le_audio_sink_note_timing(struct le_audio_sink *sink, uint32_t epoch,
 
     if (!sink)
         return LE_AUDIO_SINK_ERR_LENGTH;
-    /* Exactly one of the three PROGRESS timing bits must be set: a caller
+    /* Exactly one of the four PROGRESS timing bits must be set: a caller
      * cannot publish an ambiguous or reserved-best state. */
     if (flags != LE_AUDIO_SINK_PROGRESS_TIMING_VALID &&
         flags != LE_AUDIO_SINK_PROGRESS_TIMING_ERROR &&
-        flags != LE_AUDIO_SINK_PROGRESS_TIMING_INVALID)
+        flags != LE_AUDIO_SINK_PROGRESS_TIMING_INVALID &&
+        flags != LE_AUDIO_SINK_PROGRESS_TIMING_UNCALIBRATED)
         return LE_AUDIO_SINK_ERR_RESERVED;
     /* Identity/freshness: only the live active generation may be marked. */
     status = require_active(sink, epoch, generation);
     if (status != LE_AUDIO_SINK_OK)
         return status;
     sink->timing_flags = flags;
-    /* Record the horizon only for a valid sample; every other state reports 0
-     * so no reader can trust an unverified finish. */
+    /* Record the horizon for every state that carries one; INVALID and ERROR
+     * report 0 so no reader can trust an unverified finish. */
     sink->timing_finish_us =
-        (flags & LE_AUDIO_SINK_PROGRESS_TIMING_VALID) ? finish_us : 0u;
+        (flags & (LE_AUDIO_SINK_PROGRESS_TIMING_VALID |
+                  LE_AUDIO_SINK_PROGRESS_TIMING_UNCALIBRATED))
+            ? finish_us
+            : 0u;
     return LE_AUDIO_SINK_OK;
 }
 

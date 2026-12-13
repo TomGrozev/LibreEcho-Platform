@@ -198,10 +198,12 @@ int le_audio_sink_note_playhead(struct le_audio_sink *sink, uint32_t epoch,
  * session is rejected untouched (LE_AUDIO_SINK_ERR_STALE_EPOCH /
  * _STALE_GENERATION), so a late sample can never mark a successor valid.
  * `flags` must be exactly one of LE_AUDIO_SINK_PROGRESS_TIMING_VALID,
- * _TIMING_ERROR or _TIMING_INVALID.  `finish_us` is recorded and published by
- * get_progress() and the PROGRESS reply only for TIMING_VALID; for any other
- * value it is reported as 0.  Opening/cancelling/losing a generation clears
- * any published timing, so it cannot leak across generations.
+ * _TIMING_UNCALIBRATED, _TIMING_ERROR or _TIMING_INVALID.  `finish_us` is
+ * recorded and published by get_progress() and the PROGRESS reply for VALID and
+ * for UNCALIBRATED (the anchored estimate of a chain whose output latency is
+ * unmeasured); for ERROR and INVALID it is reported as 0.  Opening/cancelling/
+ * losing a generation clears any published timing, so it cannot leak across
+ * generations.
  */
 int le_audio_sink_note_timing(struct le_audio_sink *sink, uint32_t epoch,
                               uint32_t generation, uint32_t flags,

@@ -326,16 +326,14 @@ int le_audio_timing_query(struct le_audio_timing *timing,
     return LE_AUDIO_TIMING_OK;
 }
 
-/* Absolute finish time of hardware output frame `h_end`; handles a past
+/* Absolute finish time of hardware output frame `h_end` from the last verified
+ * anchor, with `latency_us` of unobserved output latency added; handles a past
  * endpoint with checked signed arithmetic. */
 static int finish_at(const struct le_audio_timing *timing, uint64_t h_end,
-                     uint64_t *out_finish_us)
+                     uint32_t latency_us, uint64_t *out_finish_us)
 {
     uint64_t delta_us;
     uint64_t finish_us;
-
-    if (!timing->have_anchor || !timing->latency_calibrated)
-        return LE_AUDIO_TIMING_ERR_INVALID;
 
     if (h_end >= timing->last_playhead) {
         uint64_t remaining = h_end - timing->last_playhead;
@@ -357,12 +355,25 @@ static int finish_at(const struct le_audio_timing *timing, uint64_t h_end,
         finish_us = timing->last_sample_us - delta_us;
     }
 
-    if ((uint64_t)timing->output_latency_us > UINT64_MAX - finish_us)
+    if ((uint64_t)latency_us > UINT64_MAX - finish_us)
         return LE_AUDIO_TIMING_ERR_INVALID;
-    finish_us += (uint64_t)timing->output_latency_us;
+    finish_us += (uint64_t)latency_us;
 
     *out_finish_us = finish_us;
     return LE_AUDIO_TIMING_OK;
+}
+
+static int finish_with_latency(const struct le_audio_timing *timing,
+                               uint64_t h_end_frame, uint32_t latency_us,
+                               uint64_t *out_finish_us)
+{
+    if (!timing || !out_finish_us)
+        return LE_AUDIO_TIMING_ERR_ARGUMENT;
+    if (!timing->have_anchor)
+        return LE_AUDIO_TIMING_ERR_INVALID;
+    if (h_end_frame < timing->last_playhead)
+        return LE_AUDIO_TIMING_ERR_INVALID;
+    return finish_at(timing, h_end_frame, latency_us, out_finish_us);
 }
 
 static int finish_from(const struct le_audio_timing *timing, uint64_t h_end_frame,
@@ -370,11 +381,10 @@ static int finish_from(const struct le_audio_timing *timing, uint64_t h_end_fram
 {
     if (!timing || !out_finish_us)
         return LE_AUDIO_TIMING_ERR_ARGUMENT;
-    if (!timing->have_anchor || !timing->latency_calibrated)
+    if (!timing->latency_calibrated)
         return LE_AUDIO_TIMING_ERR_INVALID;
-    if (h_end_frame < timing->last_playhead)
-        return LE_AUDIO_TIMING_ERR_INVALID;
-    return finish_at(timing, h_end_frame, out_finish_us);
+    return finish_with_latency(timing, h_end_frame, timing->output_latency_us,
+                               out_finish_us);
 }
 
 int le_audio_timing_finish_us(const struct le_audio_timing *timing,
@@ -383,15 +393,16 @@ int le_audio_timing_finish_us(const struct le_audio_timing *timing,
     return finish_from(timing, h_end_frame, out_finish_us);
 }
 
-int le_audio_timing_source_finish_us(const struct le_audio_timing *timing,
-                                     uint64_t *out_finish_us)
+/* Finish of the mapped SOURCE hardware endpoint, with `latency_us` of
+ * unobserved output latency added; any engine silence queued after the endpoint
+ * is ignored. */
+static int source_finish_with_latency(const struct le_audio_timing *timing,
+                                      uint32_t latency_us,
+                                      uint64_t *out_finish_us)
 {
     uint64_t endpoint;
 
-    if (!timing || !out_finish_us)
-        return LE_AUDIO_TIMING_ERR_ARGUMENT;
-    if (!timing->have_anchor || !timing->latency_calibrated ||
-        !timing->source_end_valid)
+    if (!timing->have_anchor || !timing->source_end_valid)
         return LE_AUDIO_TIMING_ERR_INVALID;
 
     endpoint = timing->source_end_output_frame;
@@ -408,7 +419,30 @@ int le_audio_timing_source_finish_us(const struct le_audio_timing *timing,
         if (back_us > LE_AUDIO_TIMING_MAX_SAMPLE_AGE_US)
             return LE_AUDIO_TIMING_ERR_INVALID;
     }
-    return finish_at(timing, endpoint, out_finish_us);
+    return finish_at(timing, endpoint, latency_us, out_finish_us);
+}
+
+int le_audio_timing_source_finish_us(const struct le_audio_timing *timing,
+                                     uint64_t *out_finish_us)
+{
+    if (!timing || !out_finish_us)
+        return LE_AUDIO_TIMING_ERR_ARGUMENT;
+    if (!timing->latency_calibrated)
+        return LE_AUDIO_TIMING_ERR_INVALID;
+    return source_finish_with_latency(timing, timing->output_latency_us,
+                                      out_finish_us);
+}
+
+int le_audio_timing_source_finish_uncalibrated_us(
+    const struct le_audio_timing *timing, uint64_t *out_finish_us)
+{
+    if (!timing || !out_finish_us)
+        return LE_AUDIO_TIMING_ERR_ARGUMENT;
+    /* A calibrated chain must publish through the measured constant; this
+     * latency-0 estimate is the lesser answer and stays refused there. */
+    if (timing->latency_calibrated)
+        return LE_AUDIO_TIMING_ERR_INVALID;
+    return source_finish_with_latency(timing, 0u, out_finish_us);
 }
 
 int le_audio_timing_submit(struct le_audio_timing *timing,
@@ -704,6 +738,10 @@ int le_audio_timing_progress(struct le_audio_timing *timing,
     if (le_audio_timing_source_finish_us(timing, &source_finish_us) ==
         LE_AUDIO_TIMING_OK) {
         out->source_finish_valid = 1;
+        out->source_finish_us = source_finish_us;
+    } else if (le_audio_timing_source_finish_uncalibrated_us(
+                   timing, &source_finish_us) == LE_AUDIO_TIMING_OK) {
+        out->source_finish_uncalibrated = 1;
         out->source_finish_us = source_finish_us;
     }
     return LE_AUDIO_TIMING_OK;

@@ -74,11 +74,15 @@
  *     later task).  It reports cumulative source frames handed to the
  *     hardware timeline, the estimated monotonic finish time of the last such
  *     frame, the hardware-played cursor, the queued frame count and timing
- *     validity/error flags.  Task 3 ships no DAC timing model: the engine
- *     reports invalid timing (finish_us = 0, TIMING_INVALID set) until the
- *     engine timing task supplies one.  The hardware-played cursor is
- *     per-generation: it counts frames of the reported generation the DAC has
- *     finished and restarts at zero on OPEN, never a raw global device count.
+ *     validity/error flags.  A finish is published only under an explicit
+ *     timing bit: TIMING_VALID once the speaker chain's output latency is
+ *     measured, and TIMING_UNCALIBRATED when it is not, where the finish is
+ *     extrapolated from the engine's own hardware sample with the unmeasured
+ *     latency treated as zero.  An unmeasured chain is never reported as
+ *     VALID.  TIMING_INVALID means no finish at all (finish_us = 0).  The
+ *     hardware-played cursor is per-generation: it counts frames of the
+ *     reported generation the DAC has finished and restarts at zero on OPEN,
+ *     never a raw global device count.
  *   - FINISH declares that no further DATA will arrive for the generation and
  *     supplies the exact total source-frame count (an exact short tail is
  *     allowed).  It must name the live generation and the last accepted
@@ -192,11 +196,13 @@ enum le_audio_sink_status {
 /* OPEN_ACK.readiness bitmap. */
 #define LE_AUDIO_SINK_OPEN_READY 0x00000001u
 
-/* PROGRESS.flags bitmap.  Task 3 sets TIMING_INVALID and never VALID: no DAC
- * timing model is implemented yet. */
+/* PROGRESS.flags bitmap.  VALID and UNCALIBRATED both carry a finish_us; they
+ * never appear together, because a chain whose output latency is unmeasured
+ * cannot claim a calibrated horizon.  INVALID carries no finish at all. */
 #define LE_AUDIO_SINK_PROGRESS_TIMING_VALID 0x00000001u
 #define LE_AUDIO_SINK_PROGRESS_TIMING_ERROR 0x00000002u
 #define LE_AUDIO_SINK_PROGRESS_TIMING_INVALID 0x00000004u
+#define LE_AUDIO_SINK_PROGRESS_TIMING_UNCALIBRATED 0x00000008u
 
 /* RESET_ACK.flags bitmap.  HORIZON_VALID is clear until the timing task can
  * supply a hardware horizon. */
@@ -263,10 +269,12 @@ enum le_audio_sink_status {
  *   0   4  epoch
  *   4   4  generation
  *   8   4  sequence         last accepted sequence (0 when none)
- *   12  4  flags            TIMING_VALID | TIMING_ERROR | TIMING_INVALID
+ *   12  4  flags            TIMING_VALID | TIMING_ERROR | TIMING_INVALID |
+ *                           TIMING_UNCALIBRATED
  *   16  8  submitted_frames cumulative frames handed to the hardware timeline
  *   24  8  finish_us        monotonic estimated finish of the last submitted
- *                           source frame; 0 when timing is invalid
+ *                           source frame; 0 unless TIMING_VALID or
+ *                           TIMING_UNCALIBRATED is set
  * 32  8  played_frames    hardware-played cursor of this generation (resets on
  *                          OPEN); a stale generation's value is never applied
  *   40  4  queued_frames    frames buffered but not yet submitted

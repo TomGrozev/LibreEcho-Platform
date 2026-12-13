@@ -99,6 +99,14 @@
  * source endpoint is only extrapolated when the bounded fresh-sample window
  * justifies it, never fabricated.
  *
+ * An uncalibrated chain still gets an anchored source-endpoint estimate:
+ * `progress.source_finish_uncalibrated`/`source_finish_us` (and
+ * `le_audio_timing_source_finish_uncalibrated_us()`) extrapolate from the same
+ * verified anchor with the unmeasured output latency treated as zero, so the
+ * published finish moves with the hardware sample rather than with the
+ * reader's own clock.  It is deliberately a separate state: an unmeasured
+ * chain is never reported as calibrated.
+ *
  * No drift servo lives here; Sendspin owns synchronisation, this module only
  * measures.
  */
@@ -213,6 +221,16 @@ int le_audio_timing_finish_us(const struct le_audio_timing *timing,
 int le_audio_timing_source_finish_us(const struct le_audio_timing *timing,
                                      uint64_t *out_finish_us);
 
+/* Estimate the finish of the mapped SOURCE hardware endpoint for a chain whose
+ * output latency is NOT calibrated: the same verified-anchor extrapolation with
+ * the unmeasured latency treated as zero.  Fails closed when the latency IS
+ * calibrated (the measured constant is then the better answer), when no source
+ * range is known, or when a past endpoint is outside the bounded fresh-sample
+ * window.  A caller publishes this under its own timing bit, never as a
+ * calibrated horizon. */
+int le_audio_timing_source_finish_uncalibrated_us(
+    const struct le_audio_timing *timing, uint64_t *out_finish_us);
+
 /* Force the timing model invalid for a discontinuity that leaves the hardware
  * DRAINING (CANCEL/RESET/OPEN).  Any pre-discontinuity sample or anchor is
  * dropped and the next consistent query re-anchors; the ledger fence is kept,
@@ -318,7 +336,11 @@ struct le_audio_timing_progress {
                                 * lifetime (a successor re-primes lower) */
     int finish_valid;          /* OUTPUT-tail finish_us is a calibrated estimate */
     uint64_t finish_us;        /* estimated finish of the output tail */
-    int source_finish_valid;   /* mapped SOURCE-endpoint finish is valid */
+    int source_finish_valid;   /* mapped SOURCE-endpoint finish is calibrated */
+    int source_finish_uncalibrated; /* SOURCE-endpoint finish from the same
+                                     * anchor with the unmeasured latency at 0;
+                                     * never set together with the calibrated
+                                     * flag */
     uint64_t source_finish_us; /* estimated finish of the source endpoint */
 };
 
