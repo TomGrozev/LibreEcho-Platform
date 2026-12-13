@@ -199,6 +199,7 @@ jobs:
             test_ota_v3_transport.py \
             test_ota_log.py \
             test_ota_v3_web_status.py \
+            test_apply_target_web.py \
             ota/test_feature_provenance.py \
             ota/test_service_identity.py \
             ota/test_dev_discovery.py \
@@ -283,6 +284,9 @@ jobs:
             tools/mt8167-arm64/test_audio_engine_lidar.py \
             tools/mt8167-arm64/test_reboot_bootloader.py \
             tools/mt8167-arm64/test_verify_lidar_dtb.py \
+            tools/mt8167-arm64/test_lidar_efr32.py \
+            tools/mt8167-arm64/test_zigbee_tap.py \
+            tools/mt8167-arm64/test_libreecho_hubd.py \
             tools/mt8163-arm32/ota/make_ota_bundle.py \
             tools/mt8163-arm32/ota/feature_manifest.py \
             tools/mt8163-arm32/feature_runtime/package_runtime.py \
@@ -301,3 +305,18 @@ jobs:
           /bin/busybox sh -n tools/mt8163-arm32/initramfs/libreecho-update-fetch
           /bin/busybox sh -n tools/mt8163-arm32/operator-stale-lock-recovery.sh
           git diff --check
+
+      - name: Lidar Smart Home Hub radio tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Host gcc builds lidar-efr32; the UART is a pty.  Fail rather than
+          # skip if the compiler is missing.
+          command -v gcc
+          for suite in test_lidar_efr32 test_zigbee_tap test_libreecho_hubd; do
+            python3 "tools/mt8167-arm64/$suite.py" -v 2>&1 | tee "$RUNNER_TEMP/$suite.log"
+            if grep -q 'skipped' "$RUNNER_TEMP/$suite.log"; then
+              echo "ERROR: $suite skipped tests; the radio suites must run" >&2
+              exit 1
+            fi
+          done

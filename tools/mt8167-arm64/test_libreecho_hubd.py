@@ -17,6 +17,7 @@ import socket
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -50,7 +51,10 @@ case "$cmd" in
     flash)
         [ -e "$FAKE/flash_fails" ] && exit 1
         exit 0 ;;
-    run|bridge)
+    bridge)
+        echo "${LIDAR_EFR32_MAP-unset}" > "$FAKE/bridge_map"
+        exec sleep 300 ;;
+    run)
         exec sleep 300 ;;
 esac
 exit 2
@@ -120,6 +124,7 @@ class HubdTests(unittest.TestCase):
             os.environ,
             FAKE=str(self.fake), CONFIG=str(self.config), FW_DIR=str(self.fw),
             STATUS=str(self.status), RUN_DIR=str(r / "run"),
+            ZIGBEE_MAP=str(r / "run" / "zigbee-map.json"),
             LOGFILE=str(r / "hubd.log"), STATE=str(r / "thread"),
             EFR32=str(r / "efr32"), DAEMON=str(r / "otbr-agent"),
             SSD="no-such-start-stop-daemon",
@@ -282,6 +287,26 @@ class HubdTests(unittest.TestCase):
         # holder first, then probe, then bridge
         verbs = [c.split()[0] for c in self.calls() if c.split()[0] != "gbl-check"]
         self.assertEqual(verbs, ["run", "probe", "bridge"])
+
+    def test_zigbee_map_is_handed_to_the_bridge_and_cleared(self):
+        mapfile = self.root / "run" / "zigbee-map.json"
+        mapfile.write_text('{"stale": true}')
+        (self.root / "run" / "zigbee-map.json.tmp").write_text("partial")
+        self.seed_backup()
+        self.probe_seq("ezsp")
+        self.settings(radio="zigbee")
+        proc = self.run_script()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # A map from an earlier run never survives into a new bridge.
+        self.assertFalse(mapfile.exists())
+        self.assertFalse((self.root / "run" / "zigbee-map.json.tmp").exists())
+        deadline = time.time() + 5
+        while not (self.fake / "bridge_map").exists() and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual((self.fake / "bridge_map").read_text().strip(), str(mapfile))
+        mapfile.write_text('{"format": 1}')
+        self.run_script("stop")
+        self.assertFalse(mapfile.exists())
 
     def test_zigbee_with_openthread_flashes_stock_then_bridges(self):
         self.seed_backup()

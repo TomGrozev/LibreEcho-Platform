@@ -45,6 +45,10 @@ STOCK_SHA=${STOCK_SHA:-$STOCK_GBL.sha256}
 ZIGBEE_GBL=${ZIGBEE_GBL:-$FW_DIR/zigbee-ncp.gbl}
 GBL=${GBL:-$FW_DIR/lidar-ot-rcp.gbl}
 STATUS=${STATUS:-/run/libreecho/hub-status.json}
+# The bridge's passive Zigbee network map (read by the web UI).  It only
+# exists while the bridge runs, so the page never shows a stale network.
+ZIGBEE_MAP=${ZIGBEE_MAP:-/run/libreecho/zigbee-map.json}
+export LIDAR_EFR32_MAP="$ZIGBEE_MAP"
 STATE=${STATE:-/data/libreecho/thread}
 RADIO_URL=${RADIO_URL:-spinel+hdlc+uart:///dev/ttyS2?uart-baudrate=115200}
 INTERFACE=${INTERFACE:-wlan0}
@@ -354,6 +358,7 @@ start_zigbee() {
             return 1
         fi
     fi
+    rm -f "$ZIGBEE_MAP" "$ZIGBEE_MAP.tmp"
     spawn "$(helper_pidfile bridge)" "$EFR32" bridge "$ZPORT" ||
         { write_status error zigbee-ncp "cannot start the bridge"; return 1; }
     sleep 1
@@ -471,6 +476,7 @@ stop_service() {
     stop_pidfile "$PIDFILE"
     for stray in $(running_pids); do kill "$stray" 2>/dev/null; done
     stop_pidfile "$(helper_pidfile bridge)"
+    rm -f "$ZIGBEE_MAP" "$ZIGBEE_MAP.tmp"
     stop_holder
     [ -f "$STATUS" ] && write_status off unknown "service stopped"
     return 0

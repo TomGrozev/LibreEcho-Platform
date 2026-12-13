@@ -546,6 +546,17 @@ done
 python3 "$SCRIPT_DIR/ota_v3_health.py" --verify-init "$OUTPUT/etc/init.d"
 
 cp -R "$UI_SOURCE/web/." "$OUTPUT/share/libreecho/web/"
+# The Lidar's own pages (the Smart Home Hub) and API paths live in the UI's
+# target overlay, which web/ alone does not carry: without this the image
+# serves the empty web/js/target.js stub.  Radar and biscuit have no overlay
+# and keep their exact bundle.
+if [[ "$UI_TARGET" == lidar ]]; then
+    [[ -f "$UI_SOURCE/src/adapter/targets/lidar/web/js/target.js" ]] || {
+        echo "ERROR: the Lidar UI source has no target pages (src/adapter/targets/lidar/web/js/target.js)" >&2
+        exit 1
+    }
+    bash "$SCRIPT_DIR/apply_target_web.sh" "$UI_SOURCE" "$UI_TARGET" "$OUTPUT/share/libreecho/web"
+fi
 install -m 0600 "$UI_SOURCE/config/defaults.json" \
     "$OUTPUT/etc/libreecho/web-config.json"
 install -m 0644 "$UI_SOURCE/config/airplay2.conf" \
