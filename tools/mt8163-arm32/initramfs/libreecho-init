@@ -3145,6 +3145,7 @@ ota_health_confirm_worker()
         CONFIRM_MODE=ota
         log ota-health-confirm-pending
         pmsg_marker ota-health-pending
+        pending_schema=$($BB sed -n 's/^schema=//p' /data/libreecho/update/pending)
         pending_slot=$($BB sed -n 's/^slot=//p' /data/libreecho/update/pending)
         bh_mode_value=ota
         bh_pending=$pending_slot
@@ -3233,7 +3234,17 @@ ota_health_confirm_worker()
     case "$pending_slot:$selected_slot" in
         a:a|b:b) ;;
         a:b|b:a)
-            if [ "$($BB sed -n 's/^schema=//p' /data/libreecho/update/pending 2>/dev/null)" = 2 ]; then
+            if [ "$pending_schema" = 3 ]; then
+                # The foreground activation path owns whole-generation rollback
+                # under generation.lock. It verifies pending, records history,
+                # clears pending/pins and only then runs GC. Never move pending
+                # here: activation may be between signature verification and
+                # its manifest-hash binding, and losing the file there disables
+                # every feature for this boot. Do not compete for its lock either.
+                log ota-v3-fallback-owned-by-activation
+                return 0
+            fi
+            if [ "$pending_schema" = 2 ]; then
                 if [ -r /data/libreecho/update/feature-commit ]; then
                     # The helper acts inside the update root a UI-triggered
                     # check or install stages into: it records its fallback

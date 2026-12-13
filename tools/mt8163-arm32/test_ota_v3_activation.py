@@ -175,6 +175,103 @@ for daemon in ('libreecho-audio-engine','libreecho-ttsd','libreecho-waked','libr
         self.assertFalse((self.control / 'pending').exists())
         self.assertFalse((self.generations / 'test-target').exists())
 
+    def boot_worker(self):
+        from test_issue_157_ota_rollback_finalization import _BootWorkerFixture
+        fixture = _BootWorkerFixture(self.root / 'worker')
+        source = fixture.harness.read_text().replace(str(fixture.update), str(self.control))
+        helper = fixture.root / 'usr/local/sbin/libreecho-feature-transaction'
+        helper.write_text('#!/bin/sh\nexec /bin/busybox sh "$TRANSACTION" "$@"\n')
+        fixture.harness.write_text(source)
+        return fixture
+
+    def test_health_worker_cannot_move_pending_during_generation_verification(self):
+        import time
+        self.prepared()
+        self.cmdline.write_text('androidboot.slot_suffix=_a\n')
+        self.set_bcb('a', '0')
+        self.p, self.s = self.signed(self.text.replace('transaction_id=test-target', 'transaction_id=prior')
+                                    .replace(hashlib.sha256(self.boot.read_bytes()).hexdigest(),
+                                             hashlib.sha256(self.boot_a.read_bytes()).hexdigest()))
+        self.assertEqual(self.run_assembly().returncode, 0)
+        pending = (self.control / 'pending').read_bytes()
+        fixture = self.boot_worker()
+        # Stop the foreground inside verify_generation, before pending's digest
+        # binding is read. The background health worker must not rename it.
+        verifier = self.root / 'paused-generation'
+        verifier.write_text('#!/bin/sh\ntouch "$PAUSED"\n'
+                            'i=0; while [ ! -e "$RESUME" ]; do\n'
+                            '  i=$((i+1)); [ "$i" -lt 200 ] || exit 1; sleep .05\ndone\n'
+                            'exec /bin/busybox sh "$REAL_GENERATION" "$@"\n')
+        verifier.chmod(0o755)
+        paused, resume = self.root / 'paused', self.root / 'resume'
+        env = dict(self.env, GENERATION_TOOL=str(verifier), REAL_GENERATION=str(GENERATION),
+                   PAUSED=str(paused), RESUME=str(resume), TRANSACTION=str(TRANSACTION),
+                   BOOT_LOG=str(fixture.boot_log))
+        init = (TOOLS / 'initramfs/libreecho-init').read_text()
+        start = init.index('activate_feature_transaction()')
+        body = init[start:init.index('\n}\n', start) + 3]
+        body = body.replace('/usr/local/sbin/libreecho-feature-transaction', str(TRANSACTION))
+        body = body.replace('/data/libreecho/update', str(self.control))
+        foreground = self.root / 'foreground-init'
+        foreground.write_text('BB=/bin/busybox\nrunning_slot_id() { echo a; }\n'
+                              'restore_committed_boot_store() { :; }\n' + body + '\nactivate_feature_transaction\n')
+        process = subprocess.Popen(['/bin/busybox', 'sh', str(foreground)],
+                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 10
+            while not paused.exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue(paused.exists(), 'foreground did not reach verification')
+            worker = subprocess.run(['/bin/busybox', 'sh', str(fixture.harness)],
+                                    env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(worker.returncode, 0, worker.stderr)
+            self.assertTrue((self.control / 'pending').exists(),
+                            'health worker moved v3 pending outside the generation lock')
+            self.assertEqual((self.control / 'pending').read_bytes(), pending)
+            self.assertFalse((self.control / 'rolled-back').exists())
+            self.assertTrue((self.generations / 'test-target.pin').exists())
+        finally:
+            resume.touch()
+            out, err = process.communicate(timeout=20)
+        self.assertEqual(process.returncode, 0, out + err)
+        self.assertNotIn('pending-manifest', err)
+        self.assertEqual(len(self.mount_log.read_text().splitlines()), 5)
+        self.assertTrue(all('/prior/features/' in line for line in self.mount_log.read_text().splitlines()))
+        self.assertEqual((self.control / 'current').read_text(), 'prior\n')
+        self.assertFalse((self.control / 'pending').exists())
+        self.assertIn('transaction_id=test-target', (self.control / 'rolled-back').read_text())
+
+    def test_health_worker_v3_rollback_validates_binding_and_retires_pin(self):
+        self.prepared()
+        self.cmdline.write_text('androidboot.slot_suffix=_a\n')
+        self.set_bcb('a', '0')
+        fixture = self.boot_worker()
+        env = dict(self.env, TRANSACTION=str(TRANSACTION), BOOT_LOG=str(fixture.boot_log))
+        pending = self.control / 'pending'
+        valid = pending.read_bytes()
+        pending.write_text(pending.read_text().replace('manifest_sha256=', 'manifest_sha256=0'))
+        rejected = pending.read_bytes()
+        for bad in (True, False):
+            if not bad:
+                pending.write_bytes(valid)
+            worker = subprocess.run(['/bin/busybox', 'sh', str(fixture.harness)],
+                                    env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(worker.returncode, 0, worker.stderr)
+            self.assertTrue(pending.exists(), 'v3 evidence belongs to foreground activation')
+            result = self.verb('rollback')
+            self.assertEqual((self.control / 'current').read_text(), 'prior\n')
+            if bad:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(pending.read_bytes(), rejected)
+                self.assertIn('pending-manifest', result.stderr)
+                self.assertTrue((self.generations / 'test-target.pin').exists())
+                self.assertFalse((self.control / 'rolled-back').exists())
+            else:
+                self.assertFalse(pending.exists())
+                self.assertFalse((self.generations / 'test-target.pin').exists())
+                self.assertFalse((self.generations / 'test-target').exists())
+                self.assertIn('version=0.14.0', (self.control / 'rolled-back').read_text())
+
     def test_committed_activation_boots_a_user_modified_boot_image(self):
         self.prepared()
         (self.control / 'current').write_text('test-target\n')
