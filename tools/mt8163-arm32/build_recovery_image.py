@@ -64,7 +64,7 @@ EVT_PADDED_SIZE = 0x10000
 ZIMAGE_MAGIC = 0x016F2818
 
 STOCK_EVT_SHA256 = "f44630ba28f503dd7503bc7cffa2ee96a319acf2f58f1456bb6f5ff23d57dee1"
-RECOVERY_INIT_SHA256 = "3007c4f327a751f3349fee8366d3c50af30b4996895b81653347abe78cae9ed3"
+RECOVERY_INIT_SHA256 = "ec3ffbe9f838ee3700ebc31dc5bebd6a040dd4f92d65f5175c1a0467c22fb40e"
 BOOT_ENVELOPE_SHA256 = "e83e11b9ef8338cf3262144870790d2b005df16baf4d119849658943e64bbf7a"
 PROVEN_ZIMAGE_SHA256 = "4e144959eb0ffaee91b37d05a0f871863a74f4abb1bad0474c2fec358d5176a6"
 PROVEN_SYSTEM_MAP_SHA256 = "527292112edd28e8facf2998eefe2224b08a05b193efc73634cd998e9113ba95"
@@ -1452,7 +1452,7 @@ def add_ui_bundle(stage: Path, bundle: Path, source: Path,
         "libreecho-timed", "libreecho-timerd", "libreecho-watchdogd",
         "libreecho-audiod", "libreecho-micd", "libreecho-ledd", "libreecho-buttond",
         "libreecho-radiod", "libreecho-btd", "libreecho-airplayd",
-        "libreecho-esphomed", "libreecho-mdnsd",
+        "libreecho-esphomed", "libreecho-mdnsd", "libreecho-lived",
         "libreecho-sttd-wyoming", "libreecho-ttsd-wyoming",
     }
     allowed_inits = (allowed_binaries - {"libreecho-mdnsd", "libreecho-sttd-wyoming",
@@ -1509,7 +1509,7 @@ def add_ui_bundle(stage: Path, bundle: Path, source: Path,
         "libreecho-timed", "libreecho-timerd", "libreecho-watchdogd",
         "libreecho-audiod", "libreecho-micd",
         "libreecho-ledd", "libreecho-buttond", "libreecho-radiod", "libreecho-btd",
-        "libreecho-airplayd", "libreecho-esphomed",
+        "libreecho-airplayd", "libreecho-esphomed", "libreecho-lived",
         "libreecho-sttd-wyoming", "libreecho-ttsd-wyoming",
         # The shared discovery supervisor: the 0.14 mDNS re-arch moved
         # responder ownership here, and without the binary the init falls back
@@ -1526,7 +1526,7 @@ def add_ui_bundle(stage: Path, bundle: Path, source: Path,
         "libreecho-micd.init", "libreecho-ledd.init", "libreecho-buttond.init",
         "libreecho-radiod.init", "libreecho-btd.init",
         "libreecho-airplayd.init", "libreecho-ttsd.init", "libreecho-waked.init",
-        "libreecho-sttd.init", "libreecho-agentd.init", "libreecho-esphomed.init",
+        "libreecho-sttd.init", "libreecho-agentd.init", "libreecho-esphomed.init", "libreecho-lived.init",
     ):
         copy_file(f"etc/init.d/{script}", f"etc/init.d/{script}", 0o755)
     copy_file("etc/libreecho/web-config.json", "etc/libreecho/web-config.json", 0o600)

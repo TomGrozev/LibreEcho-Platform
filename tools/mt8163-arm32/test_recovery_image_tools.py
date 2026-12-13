@@ -3173,11 +3173,11 @@ ota_health_services_ready
             init_script.index("start_ui_services()"):
             init_script.index("start_ui_services &")
         ]
-        self.assertIn('services="$services airplayd radiod ttsd web"', service_start)
+        self.assertIn('services="$services airplayd radiod ttsd lived web"', service_start)
         self.assertNotIn('services="$services airplayd radiod ttsd agentd web"', service_start)
         # Home Assistant mode keeps ttsd: reminders and the announce action
         # speak through it. Only agentd and sttd are local-voice-only.
-        self.assertIn('services="$services airplayd radiod ttsd esphomed web"', service_start)
+        self.assertIn('services="$services airplayd radiod ttsd esphomed lived web"', service_start)
         self.assertNotIn('services="$services airplayd radiod esphomed web"', service_start)
         self.assertIn('stop_owners="$stop_owners agentd sttd"\n', init_script)
         self.assertNotIn('stop_owners="$stop_owners agentd sttd ttsd"', init_script)
@@ -5157,6 +5157,21 @@ start_feature_service_if_enabled
             verifier.manifest_schema({"schema_version": True})
 
 
+class LiveShippingTests(unittest.TestCase):
+    def test_live_service_inventory(self) -> None:
+        bundle = (TOOLS_DIR / "ui/build_ui_bundle.sh").read_text()
+        tls = bundle.split("TLS_BINARIES=(", 1)[1].split(")", 1)[0].split()
+        self.assertIn("libreecho-lived", tls)
+        self.assertIn("usr/local/sbin/libreecho-lived", verifier.UI_BINARY_NAMES)
+        self.assertIn("etc/init.d/libreecho-lived.init", verifier.UI_INIT_NAMES)
+        graphs = production_service_graphs((TOOLS_DIR / "initramfs/libreecho-init").read_text())
+        self.assertEqual(len(graphs), 5)
+        self.assertNotIn("lived", graphs[0])
+        for graph in graphs[1:]:
+            self.assertEqual(graph.count("lived"), 1)
+            self.assertLess(graph.index("lived"), graph.index("web"))
+
+
 class EsphomeShippingTests(unittest.TestCase):
     def test_shipping_inventory_and_noise_link_contract(self) -> None:
         bundle = (TOOLS_DIR / "ui/build_ui_bundle.sh").read_text()
@@ -5431,7 +5446,7 @@ class UiTlsPackagingTests(unittest.TestCase):
         self.assertIn('"$VERIFY_TLS" --prefix "$MBEDTLS_ROOT"', bundle)
         self.assertIn('--binary "$UI_SOURCE/build/$binary"', bundle)
         self.assertIn('--binary "$OUTPUT/sbin/$binary"', bundle)
-        self.assertIn("TLS_BINARIES=(libreecho-web libreecho-radiod)", bundle)
+        self.assertIn("TLS_BINARIES=(libreecho-web libreecho-radiod libreecho-lived)", bundle)
 
     def test_mbedtls_dependency_is_pinned_and_provenanced(self) -> None:
         lock = json.loads((TOOLS_DIR / "mbedtls/SOURCE.lock").read_text())
