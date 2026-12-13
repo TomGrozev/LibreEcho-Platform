@@ -175,6 +175,273 @@ for daemon in ('libreecho-audio-engine','libreecho-ttsd','libreecho-waked','libr
         self.assertFalse((self.control / 'pending').exists())
         self.assertFalse((self.generations / 'test-target').exists())
 
+    def boot_worker(self):
+        from test_issue_157_ota_rollback_finalization import _BootWorkerFixture
+        fixture = _BootWorkerFixture(self.root / 'worker')
+        source = fixture.harness.read_text().replace(str(fixture.update), str(self.control))
+        helper = fixture.root / 'usr/local/sbin/libreecho-feature-transaction'
+        helper.write_text('#!/bin/sh\nexec /bin/busybox sh "$TRANSACTION" "$@"\n')
+        fixture.harness.write_text(source)
+        return fixture
+
+    def test_health_worker_cannot_move_pending_during_generation_verification(self):
+        self.foreground_rollback_race('boot-validating')
+
+    def test_foreground_rollback_publishes_restarting_status(self):
+        self.foreground_rollback_race('restarting')
+
+    def test_foreground_rollback_publishes_reboot_pending_status(self):
+        self.foreground_rollback_race('reboot-pending')
+
+    def test_foreground_rollback_respects_publication_lock(self):
+        self.foreground_rollback_race('boot-validating', locked=True)
+
+    def foreground_rollback_race(self, state, locked=False):
+        import time
+        self.prepared()
+        self.cmdline.write_text('androidboot.slot_suffix=_a\n')
+        self.set_bcb('a', '0')
+        self.p, self.s = self.signed(self.text.replace('transaction_id=test-target', 'transaction_id=prior')
+                                    .replace(hashlib.sha256(self.boot.read_bytes()).hexdigest(),
+                                             hashlib.sha256(self.boot_a.read_bytes()).hexdigest()))
+        self.assertEqual(self.run_assembly().returncode, 0)
+        # Real install retains these authenticated inputs even after generation
+        # rollback collects the failed generation. Use the packaged helpers.
+        staging = self.control / 'staging'
+        staging.mkdir()
+        (staging / 'manifest').write_text(self.text)
+        # self.p now names prior; sign the candidate again for retained staging.
+        _, signature = self.signed(self.text)
+        (staging / 'manifest.sig').write_bytes(signature.read_bytes())
+        (staging / 'boot.img').write_bytes(self.boot.read_bytes())
+        pending = (self.control / 'pending').read_bytes()
+        fixture = self.boot_worker()
+        # Stop the foreground inside verify_generation, before pending's digest
+        # binding is read. The background health worker must not rename it.
+        verifier = self.root / 'paused-generation'
+        verifier.write_text('#!/bin/sh\ntouch "$PAUSED"\n'
+                            'i=0; while [ ! -e "$RESUME" ]; do\n'
+                            '  i=$((i+1)); [ "$i" -lt 200 ] || exit 1; sleep .05\ndone\n'
+                            'exec /bin/busybox sh "$REAL_GENERATION" "$@"\n')
+        verifier.chmod(0o755)
+        paused, resume = self.root / 'paused', self.root / 'resume'
+        env = dict(self.env, GENERATION_TOOL=str(verifier), REAL_GENERATION=str(GENERATION),
+                   PAUSED=str(paused), RESUME=str(resume), TRANSACTION=str(TRANSACTION),
+                   BOOT_LOG=str(fixture.boot_log))
+        init = (TOOLS / 'initramfs/libreecho-init').read_text()
+        start = init.index('activate_feature_transaction()')
+        body = init[start:init.index('\n}\n', start) + 3]
+        body = body.replace('/usr/local/sbin/libreecho-feature-transaction', str(TRANSACTION))
+        body = body.replace('/data/libreecho/update', str(self.control))
+        foreground = self.root / 'foreground-init'
+        # Include the real worker's terminal-only entry, not a publisher stub.
+        fixture.shim.write_text(fixture.shim.read_text().replace(str(fixture.update), str(self.control)))
+        worker_body_text = fixture._redirected_worker().replace(str(fixture.update), str(self.control))
+        detail = 'detail=health-confirm-failed:web-status\n' if state == 'restarting' else ''
+        original_state = f'schema=1\nstate={state}\nprogress=0\n{detail}'
+        (self.control / 'state').write_text(original_state)
+        (self.control / 'check-status').write_text('schema=1\nstatus=reboot-pending\nlatest_version=0.14.0\n')
+        foreground.write_text(f'BB="{fixture.shim}"\nIMAGE_PROFILE=ota\nrunning_slot_id() {{ echo a; }}\n'
+                              'log() { :; }\nrestore_committed_boot_store() { :; }\n'
+                              + worker_body_text + '\n' + body + '\nactivate_feature_transaction\n')
+        process = subprocess.Popen(['/bin/busybox', 'sh', str(foreground)],
+                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 10
+            while not paused.exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue(paused.exists(), 'foreground did not reach verification')
+            worker = subprocess.run(['/bin/busybox', 'sh', str(fixture.harness)],
+                                    env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(worker.returncode, 0, worker.stderr)
+            self.assertTrue((self.control / 'pending').exists(),
+                            'health worker moved v3 pending outside the generation lock')
+            self.assertEqual((self.control / 'pending').read_bytes(), pending)
+            self.assertFalse((self.control / 'rolled-back').exists())
+            self.assertTrue((self.generations / 'test-target.pin').exists())
+            self.assertEqual((self.control / 'state').read_text(), original_state)
+            if locked:
+                (fixture.root / 'run/libreecho/fetch.lock').mkdir()
+        finally:
+            resume.touch()
+            out, err = process.communicate(timeout=20)
+        self.assertEqual(process.returncode, 0, out + err)
+        self.assertNotIn('pending-manifest', err)
+        self.assertEqual(len(self.mount_log.read_text().splitlines()), 5)
+        self.assertTrue(all('/prior/features/' in line for line in self.mount_log.read_text().splitlines()))
+        self.assertEqual((self.control / 'current').read_text(), 'prior\n')
+        self.assertFalse((self.control / 'pending').exists())
+        self.assertIn('transaction_id=test-target', (self.control / 'rolled-back').read_text())
+        if locked:
+            self.assertEqual((self.control / 'state').read_text(), original_state)
+            self.assertIn('status=reboot-pending\n', (self.control / 'check-status').read_text())
+            self.assertFalse(fixture.publishes.exists())
+            (fixture.root / 'run/libreecho/fetch.lock').rmdir()
+            # The normal worker can retry once the concurrent writer releases.
+            retry = subprocess.run(['/bin/busybox', 'sh', str(fixture.harness)],
+                                   env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertIn('state=rolled-back\n', (self.control / 'state').read_text())
+        self.assertIn('status=update-held-after-rollback\n', (self.control / 'check-status').read_text())
+        status_tool = self.root / 'update-status'
+        status_source = (TOOLS / 'initramfs/libreecho-update').read_text().replace(
+            'DATA_ROOT=/data', 'DATA_ROOT=' + str(self.data.parent)).replace(
+            'BOOTCTL=/usr/local/sbin/libreecho-bootctl', 'BOOTCTL=' + self.env['BOOTCTL'])
+        # The sandbox data tree is already mounted; never probe host partitions.
+        status_tool.write_text(status_source.replace('case "${1:-}" in',
+                              'require_userdata() { :; }\ncase "${1:-}" in'))
+        status = subprocess.run(['/bin/busybox', 'sh', str(status_tool), 'status'],
+                                env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn('state=rolled-back\n', status.stdout)
+        publications = fixture.publishes.read_text().splitlines()
+        self.assertEqual(publications, ['state locks: install fetch', 'check-status locks: install fetch'])
+        self.assertFalse((self.control / 'staging').exists())
+        self.assertFalse((self.control / 'generation.lock').exists())
+        self.assertFalse((self.control / 'install.lock').exists())
+        self.assertFalse((fixture.root / 'run/libreecho/fetch.lock').exists())
+
+    def test_v3_retained_staging_proof_refuses_mismatch_unsafe_and_busy(self):
+        import os
+        import shutil
+        self.prepared()
+        staging = self.control / 'staging'
+        staging.mkdir()
+        (staging / 'manifest').write_bytes(self.p.read_bytes())
+        (staging / 'manifest.sig').write_bytes(self.s.read_bytes())
+        (staging / 'boot.img').write_bytes(self.boot.read_bytes())
+        self.cmdline.write_text('androidboot.slot_suffix=_a\n')
+        self.set_bcb('a', '0')
+        self.assertEqual(self.verb('rollback').returncode, 0)
+        self.assertFalse((self.generations / 'test-target').exists())
+        history = self.control / 'rolled-back'
+        original_history = history.read_bytes()
+        original_manifest = (staging / 'manifest').read_bytes()
+        original_signature = (staging / 'manifest.sig').read_bytes()
+        fixture = self.boot_worker()
+        env = dict(self.env, TRANSACTION=str(TRANSACTION), BOOT_LOG=str(fixture.boot_log))
+        original_state = 'schema=1\nstate=boot-validating\nprogress=0\n'
+        original_check = 'schema=1\nstatus=reboot-pending\nlatest_version=0.14.0\n'
+        cases = ('digest', 'transaction', 'version', 'channel', 'slot', 'grammar',
+                 'manifest', 'signature', 'foreign-signed-manifest', 'symlink',
+                 'fifo', 'staging-symlink', 'history-symlink', 'pending', 'feature-commit',
+                 'generation-lock', 'install-lock', 'fetch-lock', 'unconfirmed', 'candidate-running')
+        for case in cases:
+            with self.subTest(case=case):
+                lock = None
+                history.write_bytes(original_history)
+                (self.control / 'state').write_text(original_state)
+                (self.control / 'check-status').write_text(original_check)
+                if case in ('digest', 'transaction', 'version', 'channel', 'slot', 'grammar'):
+                    replacements = {'digest': ('manifest_sha256=', 'manifest_sha256=0'),
+                                    'transaction': ('transaction_id=test-target', 'transaction_id=foreign'),
+                                    'version': ('version=0.14.0', 'version=9.9.9'),
+                                    'channel': ('update_channel=dev', 'update_channel=stable'),
+                                    'slot': ('slot=b', 'slot=a'),
+                                    'grammar': ('schema=3', 'schema=3\nschema=3')}
+                    old, new = replacements[case]
+                    self.assertIn(old, history.read_text())
+                    history.write_text(history.read_text().replace(old, new))
+                elif case == 'manifest':
+                    (staging / 'manifest').write_bytes(original_manifest + b'foreign=value\n')
+                elif case == 'signature':
+                    (staging / 'manifest.sig').write_bytes(b'not a signature')
+                elif case == 'foreign-signed-manifest':
+                    p, s = self.signed(self.text.replace('transaction_id=test-target', 'transaction_id=foreign'))
+                    (staging / 'manifest').write_bytes(p.read_bytes())
+                    (staging / 'manifest.sig').write_bytes(s.read_bytes())
+                elif case == 'symlink':
+                    (staging / 'link').symlink_to(self.boot)
+                elif case == 'fifo':
+                    os.mkfifo(staging / 'fifo')
+                elif case == 'staging-symlink':
+                    staging.rename(self.control / 'saved-staging')
+                    staging.symlink_to(self.control / 'saved-staging', target_is_directory=True)
+                elif case == 'history-symlink':
+                    history.rename(self.control / 'saved-history')
+                    history.symlink_to(self.control / 'saved-history')
+                elif case in ('pending', 'feature-commit'):
+                    (self.control / case).write_text('schema=3\ntransaction_id=test-target\n')
+                elif case.endswith('-lock'):
+                    lock = (fixture.root / 'run/libreecho/fetch.lock' if case == 'fetch-lock'
+                            else self.control / case.replace('-', '.'))
+                    lock.mkdir()
+                    if case == 'generation-lock':
+                        (lock / 'owner').write_text(f'{os.getpid()} ' + Path('/proc/sys/kernel/random/boot_id').read_text())
+                elif case == 'unconfirmed':
+                    self.bcb.write_text('selected_slot=a\nslot_a_success=0\nslot_b_success=0\n')
+                elif case == 'candidate-running':
+                    self.cmdline.write_text('androidboot.slot_suffix=_b\n')
+                    self.set_bcb('b', '0')
+                before = history.read_bytes()
+                result = subprocess.run(['/bin/busybox', 'sh', str(fixture.harness), 'rollback-terminal-only'],
+                                        env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((self.control / 'state').read_text(), original_state)
+                self.assertEqual((self.control / 'check-status').read_text(), original_check)
+                self.assertEqual(history.read_bytes(), before)
+                self.assertTrue(staging.exists())
+                self.assertFalse(fixture.publishes.exists())
+                if lock is not None:
+                    shutil.rmtree(lock)
+                if case == 'staging-symlink':
+                    staging.unlink()
+                    (self.control / 'saved-staging').rename(staging)
+                if case == 'history-symlink':
+                    history.unlink()
+                    (self.control / 'saved-history').rename(history)
+                for name in ('link', 'fifo'):
+                    (staging / name).unlink(missing_ok=True)
+                for name in ('pending', 'feature-commit'):
+                    (self.control / name).unlink(missing_ok=True)
+                (staging / 'manifest').write_bytes(original_manifest)
+                (staging / 'manifest.sig').write_bytes(original_signature)
+                self.cmdline.write_text('androidboot.slot_suffix=_a\n')
+                self.set_bcb('a', '0')
+        history.write_bytes(original_history)
+        proof = self.verb('rollback-evidence')
+        self.assertEqual(proof.returncode, 0, proof.stderr)
+        self.assertEqual(proof.stdout, 'rollback-evidence transaction_id=test-target slot=b\n')
+        self.assertEqual(history.read_bytes(), original_history)
+        self.assertTrue(staging.exists(), 'proof must not clean staging')
+
+    def test_packaged_rollback_evidence_still_refuses_legacy_history(self):
+        (self.control / 'rolled-back').write_text('schema=2\ntransaction_id=legacy\nslot=b\n')
+        result = self.verb('rollback-evidence')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('legacy_manifest_unsupported', result.stderr)
+
+    def test_health_worker_v3_rollback_validates_binding_and_retires_pin(self):
+        self.prepared()
+        self.cmdline.write_text('androidboot.slot_suffix=_a\n')
+        self.set_bcb('a', '0')
+        fixture = self.boot_worker()
+        env = dict(self.env, TRANSACTION=str(TRANSACTION), BOOT_LOG=str(fixture.boot_log))
+        pending = self.control / 'pending'
+        valid = pending.read_bytes()
+        pending.write_text(pending.read_text().replace('manifest_sha256=', 'manifest_sha256=0'))
+        rejected = pending.read_bytes()
+        for bad in (True, False):
+            if not bad:
+                pending.write_bytes(valid)
+            worker = subprocess.run(['/bin/busybox', 'sh', str(fixture.harness)],
+                                    env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(worker.returncode, 0, worker.stderr)
+            self.assertTrue(pending.exists(), 'v3 evidence belongs to foreground activation')
+            result = self.verb('rollback')
+            self.assertEqual((self.control / 'current').read_text(), 'prior\n')
+            if bad:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(pending.read_bytes(), rejected)
+                self.assertIn('pending-manifest', result.stderr)
+                self.assertTrue((self.generations / 'test-target.pin').exists())
+                self.assertFalse((self.control / 'rolled-back').exists())
+            else:
+                self.assertFalse(pending.exists())
+                self.assertFalse((self.generations / 'test-target.pin').exists())
+                self.assertFalse((self.generations / 'test-target').exists())
+                self.assertIn('version=0.14.0', (self.control / 'rolled-back').read_text())
+
     def test_committed_activation_boots_a_user_modified_boot_image(self):
         self.prepared()
         (self.control / 'current').write_text('test-target\n')

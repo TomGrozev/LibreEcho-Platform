@@ -68,18 +68,31 @@ printf '%s\\n' "$url" "${DEV_RELEASE_TAG:-}" "${DEV_OTA_SHA256:-}"
         # Product publishes one combined radar-puffin-* release for every
         # target; each target reads its own pointer and fetches its own asset.
         build_id = TAG.removeprefix('radar-puffin-')
-        for target, slug in (('radar_puffin', 'radar-puffin'), ('biscuit', 'biscuit')):
+        for target, slug in (('radar_puffin', 'radar-puffin'), ('biscuit', 'biscuit'), ('lidar', 'lidar')):
             result = self.run_resolver((TAG + '\n' + SHA256 + '\n').encode(), target=target)
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
             self.assertIn(f'/download/{slug}-dev-channel/release-pointer-v3.txt', result.stderr)
             self.assertIn(f'/download/{TAG}/libreecho-{slug}-{build_id}.ota.tar', result.stdout)
             self.assertIn(TAG, result.stdout.splitlines())
         # No per-target release tag namespace exists, so none is accepted.
-        biscuit_tag = TAG.replace('radar-puffin', 'biscuit')
-        for target in ('radar_puffin', 'biscuit'):
-            result = self.run_resolver((biscuit_tag + '\n' + SHA256 + '\n').encode(), target=target)
-            self.assertNotEqual(result.returncode, 0, target)
-            self.assertNotIn('/download/', result.stdout)
+        for slug in ('biscuit', 'lidar'):
+            per_target_tag = TAG.replace('radar-puffin', slug)
+            for target in ('radar_puffin', 'biscuit', 'lidar'):
+                result = self.run_resolver((per_target_tag + '\n' + SHA256 + '\n').encode(), target=target)
+                self.assertNotEqual(result.returncode, 0, target)
+                self.assertNotIn('/download/', result.stdout)
+
+    def test_lidar_shared_tag_preserves_lidar_pointer_digest_and_asset(self):
+        build_id = TAG.removeprefix('radar-puffin-')
+        for tag in (TAG, 'libreecho-' + build_id, TAG.replace('-build-', '-nightly-')):
+            with self.subTest(tag=tag):
+                result = self.run_resolver((tag + '\n' + SHA256 + '\n').encode(), target='lidar')
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                expected_id = tag.removeprefix('radar-puffin-').removeprefix('libreecho-')
+                self.assertEqual(result.stdout.splitlines(), [
+                    f'/download/{tag}/libreecho-lidar-{expected_id}.ota.tar', tag, SHA256])
+                self.assertIn('/download/lidar-dev-channel/release-pointer-v3.txt', result.stderr)
+                self.assertNotIn('/download/radar-puffin-dev-channel/', result.stderr)
 
     def test_pointer_read_does_not_release_the_callers_locks(self):
         """The real bounded_curl installs cleanup_locks as an EXIT trap inside

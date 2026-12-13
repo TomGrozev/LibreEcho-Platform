@@ -12,7 +12,14 @@ check_manifest() {
 # V3 state never enters a per-file transaction implementation.
 case "${1:-}" in
     preflight) check_manifest "$2" "${3:-$2.sig}";;
-    prepare-boot|recover-installed|abort-before-activation|rollback-evidence)
+    rollback-evidence)
+        # Only finalized v3 history uses the generation proof. Legacy entry
+        # points remain unsupported; never infer a version from staging alone.
+        [ "$($BB sed -n 's/^schema=//p' "$ROOT/rolled-back" 2>/dev/null)" = 3 ] ||
+            fail legacy_manifest_unsupported
+        export ROOT
+        exec /bin/busybox sh "${GENERATION_TRANSACTION:-/usr/local/sbin/libreecho-generation-transaction}" "$@";;
+    prepare-boot|recover-installed|abort-before-activation)
         fail legacy_manifest_unsupported;;
     activate|activate-mounts|activate-committed|restore-boot-store|commit|commit-after-confirm|rollback|fallback|gc|https-client|provenance|status|verify-running)
         export ROOT

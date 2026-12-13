@@ -467,6 +467,37 @@ restore_boot_store() {
     [ "$(image_hash "$BOOT_A")" = "$want" ] || fail boot-store-restore-hash
     printf 'BOOT_STORE_RESTORED\n'
 }
+# Read-only authorization for the boot worker, called while it holds fetch
+# then install.lock. The dispatch also takes generation.lock, so rollback must
+# have finished retiring pending before this proof can succeed. The failed
+# generation may already have been collected: authenticate the retained staged
+# manifest instead, binding every history field to it (including its digest).
+rollback_evidence() {
+    local history=$ROOT/rolled-back staging=$ROOT/staging entry
+    for entry in pending feature-commit; do
+        safe_path "$ROOT/$entry"
+        [ ! -e "$ROOT/$entry" ] && [ ! -L "$ROOT/$entry" ] || fail rollback-live-record
+    done
+    regular "$history" rollback-history
+    [ "$($BB stat -c %s "$history")" -le 8192 ] || fail rollback-history-size
+    safe_path "$staging"
+    [ -d "$staging" ] || fail rollback-staging
+    # No special files, symlinks or unreadable subtrees may be erased by the
+    # caller after a successful proof. Check find's status, not only its output.
+    entry=$($BB find "$staging" ! -type f ! -type d -print) || fail rollback-staging
+    [ -z "$entry" ] || fail rollback-staging
+    MANIFEST=$staging/manifest
+    regular "$MANIFEST" rollback-manifest
+    regular "$staging/manifest.sig" rollback-signature
+    "${TARGET_MANIFEST:-/usr/local/sbin/libreecho-target-manifest}" check \
+        "$MANIFEST" "$staging/manifest.sig" || fail rollback-manifest-invalid
+    SLOT=$(value slot "$history"); case "$SLOT" in a|b) ;; *) fail rollback-slot;; esac
+    TX=$(value transaction_id "$MANIFEST"); valid_id "$TX"
+    [ "$($BB cat "$history")" = "$(write_result)" ] || fail rollback-history-binding
+    read_bcb
+    [ "$SELECTED" != "$SLOT" ] && [ "$SUCCESS" = 1 ] || fail rollback-bcb
+    printf 'rollback-evidence transaction_id=%s slot=%s\n' "$TX" "$SLOT"
+}
 rollback() {
     [ -e "$PENDING" ] || return 0
     validate_pending
@@ -600,6 +631,7 @@ case "${1:-}" in
     restore-boot-store) restore_boot_store;;
     commit|commit-after-confirm) commit;;
     rollback|fallback) rollback;;
+    rollback-evidence) rollback_evidence;;
     gc) [ ! -e "$ROOT/install.lock" ] || fail gc-install-busy; gc;;
     *) fail usage;;
 esac
