@@ -9,6 +9,10 @@ BOOTCTL=${BOOTCTL:-/usr/local/sbin/libreecho-bootctl}
 CMDLINE_FILE=${CMDLINE_FILE:-/proc/cmdline}
 BOOT_A=${BOOT_A:-/dev/mmcblk0p10}
 BOOT_B=${BOOT_B:-/dev/mmcblk0p11}
+# Issue #441: the initramfs names itself; the boot image carries the same id in
+# its last 512-byte sector (32767 sectors into a 16 MiB image).
+RUNNING_BOOT_ID_FILE=${RUNNING_BOOT_ID_FILE:-/etc/libreecho/boot-image-id}
+BOOT_ID_FOOTER_SKIP=${BOOT_ID_FOOTER_SKIP:-32767}
 MOUNT=${MOUNT:-/bin/mount}
 RUN_ROOT=${RUN_ROOT:-/run}
 MOUNTINFO_FILE=${MOUNTINFO_FILE:-/proc/self/mountinfo}
@@ -216,6 +220,35 @@ slot_image() {
 image_hash() {
     $BB dd if="$1" bs=4096 count=4096 2>/dev/null | $BB sha256sum | $BB awk '{print $1}'
 }
+# Boot image id recorded in the image's footer sector; fails when the image has
+# no (valid) footer, as every image built before this check does.
+read_image_boot_id() {
+    local line id
+    line=$($BB dd if="$1" bs=512 skip="$BOOT_ID_FOOTER_SKIP" count=1 2>/dev/null |
+        $BB tr '\0' '\n' | $BB head -n 1)
+    case "$line" in LIBREECHO_BOOT_ID=*) ;; *) return 1;; esac
+    id=${line#LIBREECHO_BOOT_ID=}
+    valid_hash "$id" || return 1
+    printf '%s\n' "$id"
+}
+# The partition hash proves the flash holds the signed candidate, not that LK
+# booted it: a bootloader that follows slot b loads the old image from boot_b
+# while boot_a holds the candidate.  The running initramfs names itself, so
+# require it to match the image in the store being verified.
+verify_running_boot_id() {
+    local device=$1 err=${2:-running-boot-id} running_id image_id
+    if [ -e "$RUNNING_BOOT_ID_FILE" ] || [ -L "$RUNNING_BOOT_ID_FILE" ]; then
+        regular "$RUNNING_BOOT_ID_FILE" running-boot-id
+        running_id=$($BB cat "$RUNNING_BOOT_ID_FILE" 2>/dev/null)
+        valid_hash "$running_id" || fail "$err"
+        image_id=$(read_image_boot_id "$device") || fail "$err"
+        [ "$running_id" = "$image_id" ] || fail "$err"
+    elif read_image_boot_id "$device" >/dev/null 2>&1; then
+        # The store holds an image that names itself, but the running one does
+        # not: an older image booted.
+        fail "$err"
+    fi
+}
 read_bcb() {
     local bcb bare running next running_priority running_tries running_success
     local selected_priority v
@@ -266,6 +299,7 @@ verify_boot() {
     [ -b "$device" ] || [ -f "$device" ] || fail boot-device
     actual=$(image_hash "$device")
     [ "$actual" = "$(value boot_sha256 "$MANIFEST")" ] || fail "${1:-boot-hash}"
+    verify_running_boot_id "$device" running-boot-id
 }
 
 activate_generation() {

@@ -280,23 +280,43 @@ static int read_sector(uint8_t *sector)
     return length == SECTOR_SIZE ? 0 : -1;
 }
 
+/* Each failure names the step that failed so an unprivileged open (EACCES)
+ * can be told apart from an eMMC write, flush or readback fault. */
 static int write_sector(const uint8_t *sector)
 {
     uint8_t verify[SECTOR_SIZE];
     int fd = open("/dev/mmcblk0p8", O_RDWR | O_CLOEXEC | O_SYNC);
     ssize_t length;
 
-    if (fd < 0)
+    if (fd < 0) {
+        fprintf(stderr, "ERROR: misc open for write failed: %s\n",
+                strerror(errno));
         return -1;
+    }
     length = pwrite(fd, sector, SECTOR_SIZE, BCB_SECTOR_OFFSET);
-    if (length != SECTOR_SIZE || fsync(fd)) {
+    if (length != SECTOR_SIZE) {
+        fprintf(stderr, "ERROR: misc write failed: %s\n",
+                length < 0 ? strerror(errno) : "short write");
+        close(fd);
+        return -1;
+    }
+    if (fsync(fd)) {
+        fprintf(stderr, "ERROR: misc flush failed: %s\n", strerror(errno));
         close(fd);
         return -1;
     }
     length = pread(fd, verify, SECTOR_SIZE, BCB_SECTOR_OFFSET);
     close(fd);
-    return length == SECTOR_SIZE &&
-           !memcmp(sector, verify, SECTOR_SIZE) ? 0 : -1;
+    if (length != SECTOR_SIZE) {
+        fprintf(stderr, "ERROR: misc readback failed: %s\n",
+                length < 0 ? strerror(errno) : "short read");
+        return -1;
+    }
+    if (memcmp(sector, verify, SECTOR_SIZE)) {
+        fprintf(stderr, "ERROR: misc readback mismatch\n");
+        return -1;
+    }
+    return 0;
 }
 
 static void print_status(const uint8_t *bcb, int running_slot)
@@ -365,6 +385,35 @@ static int activate(uint8_t *bcb, int target)
     }
     bcb[5 + current] = slot_metadata(14, 0, 1);
     bcb[5 + target] = slot_metadata(15, 3, 0);
+    return 0;
+}
+
+/* Pinned (fixed-a) updates, issue #441.  On this layout slot a always loads
+ * boot_a (p10) whatever the bootloader does with slot b: a bootloader that
+ * honours slot b loads boot_b (p11), the confirmed backup copy of the running
+ * image.  Before the updater overwrites boot_a it therefore parks the BCB on
+ * the confirmed slot b, so a power loss during the write boots the verified
+ * backup instead of a half-written boot_a.  The updater then calls activate a,
+ * which is an ordinary b -> a transition. */
+static int stage_backup(uint8_t *bcb)
+{
+    int current;
+
+    if (strcmp(boot_layout, "pinned")) {
+        fprintf(stderr, "ERROR: stage-backup needs the pinned boot layout\n");
+        return -1;
+    }
+    current = selected_slot(bcb);
+    if (current < 0) {
+        fprintf(stderr, "ERROR: BCB has no bootable slot\n");
+        return -1;
+    }
+    if (!slot_success(bcb, current)) {
+        fprintf(stderr, "ERROR: current slot is not confirmed successful\n");
+        return -1;
+    }
+    bcb[5 + 0] = slot_metadata(14, 0, 0);
+    bcb[5 + 1] = slot_metadata(15, 0, 1);
     return 0;
 }
 
@@ -525,7 +574,7 @@ static int request_bootloader(void)
 static void usage(const char *program)
 {
     fprintf(stderr, "Usage: %s status [a|b] | activate <a|b> | confirm <a|b> | "
-            "reboot-bootloader\n", program);
+            "stage-backup | reboot-bootloader\n", program);
 }
 
 #ifdef LIBREECHO_TARGET_LIDAR
@@ -567,6 +616,16 @@ int main(int argc, char **argv)
     }
     if (argc == 2 && !strcmp(argv[1], "reboot-bootloader"))
         return request_bootloader() ? 1 : 0;
+    if (argc == 2 && !strcmp(argv[1], "stage-backup")) {
+        if (stage_backup(bcb))
+            return 1;
+        if (!bcb_valid(bcb) || write_sector(sector)) {
+            fprintf(stderr, "ERROR: BCB update/readback failed\n");
+            return 1;
+        }
+        print_status(bcb, -1);
+        return 0;
+    }
     if (argc != 3 || (slot = parse_slot(argv[2])) < 0) {
         usage(argv[0]);
         return 2;
