@@ -654,6 +654,14 @@ class RadarTreeDiffTests(unittest.TestCase):
             esphome_functions, esphome_base_functions = parse(esphome_raw), parse(esphome_base)
             esphome_changed = {n for n in esphome_functions if esphome_functions[n] != esphome_base_functions.get(n)}
             self.assertEqual(esphome_changed, {'add_ui_bundle'})
+            # #168 adds only these three entries to the pinned ESPHome source.
+            for anchor, entry in [('"libreecho-esphomed", "libreecho-mdnsd",', '"libreecho-lived",'),
+                                  ('"libreecho-airplayd", "libreecho-esphomed",', '"libreecho-lived",'),
+                                  ('"libreecho-esphomed.init",', '"libreecho-lived.init",')]:
+                expected_bundle = esphome_functions['add_ui_bundle']
+                assert expected_bundle is not None
+                self.assertEqual(expected_bundle.count(anchor), 1, anchor)
+                esphome_functions['add_ui_bundle'] = expected_bundle.replace(anchor, anchor + ' ' + entry)
             # OTA v3 moved feature payload mounting to the generation. The
             # reviewed v3 startup contract is pinned to its exact source.
             # The saved-SSH-switch change (activation contract and persistent
