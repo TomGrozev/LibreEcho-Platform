@@ -764,6 +764,17 @@ class RadarTreeDiffTests(unittest.TestCase):
             esphome_functions, esphome_base_functions = parse(esphome_raw), parse(esphome_base)
             esphome_changed = {n for n in esphome_functions if esphome_functions[n] != esphome_base_functions.get(n)}
             self.assertEqual(esphome_changed, {'add_ui_bundle'})
+            # #168 adds only these three entries to the pinned 0.15 target-aware bundle.
+            expected_bundle = new_functions['add_ui_bundle']
+            assert expected_bundle is not None
+            for anchor, entry in [('"libreecho-esphomed", "libreecho-mdnsd",', '"libreecho-lived",'),
+                                  ('"libreecho-airplayd", "libreecho-esphomed",', '"libreecho-lived",'),
+                                  ('"libreecho-esphomed.init",', '"libreecho-lived.init",')]:
+                addition = anchor + ' ' + entry
+                self.assertEqual(expected_bundle.count(addition), 1, addition)
+                expected_bundle = expected_bundle.replace(addition, anchor)
+            self.assertEqual(hashlib.sha256(expected_bundle.encode()).hexdigest(),
+                             '1d683eb469bea3cf981c3a7dc75c1590468e218dd2cc89ef5fe212767468f758')
             # OTA v3 moved feature payload mounting to the generation. The
             # reviewed v3 startup contract is pinned to its exact source.
             # The saved-SSH-switch change (activation contract and persistent
@@ -774,17 +785,22 @@ class RadarTreeDiffTests(unittest.TestCase):
             # cannot drift from the reviewed staging/verification pair.
             v3_reviewed = {'validate_ui_startup_contract': '057cec9bafb61e7c9c69422729b4903356e39cc588e60fe67ae892c0de7e48b5',
                            'add_ssh_bundle': 'b82b051f1e05d650aa5ac9387c7f1ed46b14e0ca3db86b7b1083382b57a976c1',
-                           'add_ui_bundle': '1d683eb469bea3cf981c3a7dc75c1590468e218dd2cc89ef5fe212767468f758'}
+                           # Issue #441: require etc/libreecho/boot-image-id in stage and write the
+                           # matching 512-byte LIBREECHO_BOOT_ID footer in the last boot.img sector.
+                           'validate_stage': '5ef3dc635baa45d7757494d13f7d6a72e4bd7423f8ea40d9e03d00b5951adfb4',
+                           'package_boot': '8fc631ae85a50023ae90842f9c38d558fedb10a682ae0db49fa282ba6c84f5df',
+                           'format_boot_image_id_footer': 'd6761c9083bfe6536e36e6b02613af3da0a187602751443642b6caaba922c46f'}
             for name, digest in v3_reviewed.items():
                 self.assertEqual(hashlib.sha256(new_functions[name].encode()).hexdigest(), digest, name)
-            for name in old_functions.keys() & new_functions.keys() - {'main', 'add_overlay', 'add_ota_tools'} - v3_reviewed.keys():
+            for name in old_functions.keys() & new_functions.keys() - {'main', 'add_overlay', 'add_ota_tools', 'add_ui_bundle'} - v3_reviewed.keys():
                 expected = esphome_functions[name] if name in esphome_changed else old_functions[name]
                 self.assertEqual(expected, new_functions[name], name)
             summary = {'base': self.BASE, 'evidence_class': 'unit_staging_not_ARM_image',
                        'allowed_exclusions': sorted(self.ALLOWED), 'changed_paths': sorted(changes),
                        'unchanged_entries': sum(left.get(k) == right.get(k) for k in left.keys() | right.keys()),
                        'before': left, 'after': right, 'unexpected_changes': [],
-                       'kernel_dtb_envelope_packaging_functions_identical': True,
+                       'kernel_dtb_envelope_packaging_functions_identical': False,
+                       'boot_image_id_footer_bytes': image.BOOT_IMAGE_ID_FOOTER_SIZE,
                        'radar_bundle_features_identical': True,
                        'radar_bundle_manifest_only_adds_target_and_fastboot_products': True,
                        'radar_zip_only_changed_member': 'META-INF/com/google/android/update-binary'}

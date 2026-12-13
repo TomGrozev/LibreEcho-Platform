@@ -1106,7 +1106,8 @@ def main() -> None:
                 stage, args.dropbear.resolve(), args.dropbearkey.resolve(),
                 args.scp.resolve(), manifest,
             )
-        shared.validate_stage(stage)
+        # MT8167 uses a separate image format with a zero-filled trailer.
+        shared.validate_stage(stage, boot_id_footer=False)
         cpio = shared.build_cpio(stage, 0)
     ramdisk = compress_ramdisk(cpio)
     if lzma.decompress(ramdisk, format=lzma.FORMAT_XZ) != cpio:

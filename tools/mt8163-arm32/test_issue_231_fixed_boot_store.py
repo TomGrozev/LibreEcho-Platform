@@ -115,6 +115,8 @@ class UpdaterStoreSelectionTests(unittest.TestCase):
             'die() { echo "ERROR:$1" >&2; exit 1; }\n'
             + functions +
             'bootctl_status\n'
+            'eval "${HARNESS_STEPS:-$DEFAULT_STEPS}"\n')
+        self.default_steps = (
             'backup_running_boot\n'
             'echo "target=$target write=$write_device backup=$backup_device"\n'
             '$BB dd if="$NEW_IMAGE" of="$write_device" bs=4096 conv=fsync 2>/dev/null\n')
@@ -125,14 +127,17 @@ class UpdaterStoreSelectionTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def install(self, store_mode, selected='a'):
+    def install(self, store_mode, selected='a', steps=None):
         inactive = 'b' if selected == 'a' else 'a'
         mode = f'boot_store_mode={store_mode}\n' if store_mode else ''
         self.bootctl.write_text('#!/bin/sh\nprintf "selected_slot=%s\\ninactive_slot=%s\\n'
                                 f'slot_{selected}_success=1\\n{mode}"'
                                 f' {selected} {inactive}\n')
         self.bootctl.chmod(0o755)
-        env = os.environ | {'FAKE_BOOTCTL': str(self.bootctl), 'NEW_IMAGE': str(self.new_image)}
+        env = os.environ | {'FAKE_BOOTCTL': str(self.bootctl), 'NEW_IMAGE': str(self.new_image),
+                            'DEFAULT_STEPS': self.default_steps}
+        if steps is not None:
+            env['HARNESS_STEPS'] = steps
         return run(['/bin/busybox', 'sh', str(self.script)], env=env)
 
     def commit(self, image):
@@ -145,13 +150,51 @@ class UpdaterStoreSelectionTests(unittest.TestCase):
         self.boot_a.write_bytes(b'running-image')
         self.boot_b.write_bytes(b'stale-image')
         self.commit(b'running-image')
-        for selected, target in (('a', 'b'), ('b', 'a')):
+        # Issue #441: whichever slot is selected, a fixed-a update targets slot a
+        # (the one slot that loads boot_a on every bootloader) and slot b stays
+        # the confirmed backup.
+        for selected in ('a', 'b'):
             self.boot_a.write_bytes(b'running-image')
             result = self.install('fixed-a', selected)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(f'target={target} write={self.boot_a} backup={self.boot_b}', result.stdout)
+            self.assertIn(f'target=a write={self.boot_a} backup={self.boot_b}', result.stdout)
             self.assertEqual(self.boot_a.read_bytes(), b'candidate-image')
             self.assertEqual(self.boot_b.read_bytes(), b'running-image')
+
+    def test_failed_candidate_write_restores_the_verified_backup(self):
+        self.boot_a.write_bytes(b'running-image')
+        self.boot_b.write_bytes(b'stale-image')
+        self.commit(b'running-image')
+        steps = ('backup_running_boot\n'
+                 'echo half-written > "$write_device"\n'
+                 'restore_backup_on_write_failure\n')
+        result = self.install('fixed-a', steps=steps)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.boot_a.read_bytes(), b'running-image')
+        self.assertEqual(self.boot_b.read_bytes(), b'running-image')
+
+    def test_restore_leaves_boot_a_alone_when_the_backup_is_not_the_running_image(self):
+        self.boot_a.write_bytes(b'running-image')
+        self.boot_b.write_bytes(b'stale-image')
+        self.commit(b'running-image')
+        steps = ('backup_running_boot\n'
+                 'echo tampered > "$backup_device"\n'
+                 'echo half-written > "$write_device"\n'
+                 'restore_backup_on_write_failure\n')
+        result = self.install('fixed-a', steps=steps)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.boot_a.read_bytes(), b'half-written\n')
+
+    def test_restore_is_a_no_op_on_slotted_layouts(self):
+        self.boot_a.write_bytes(b'running-image')
+        self.boot_b.write_bytes(b'old-image')
+        steps = ('backup_running_boot\n'
+                 'echo half-written > "$write_device"\n'
+                 'restore_backup_on_write_failure\n')
+        result = self.install('slotted', steps=steps)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.boot_a.read_bytes(), b'running-image')
+        self.assertEqual(self.boot_b.read_bytes(), b'half-written\n')
 
     def test_fixed_a_refuses_to_back_up_an_uncommitted_running_image(self):
         self.boot_a.write_bytes(b'unknown-image')
@@ -265,6 +308,21 @@ class FixedStoreTransactionTests(activation.ActivationTests):
 
 
 class BootPathWiringTests(unittest.TestCase):
+    def test_updater_parks_the_bcb_on_the_backup_before_overwriting_boot_a(self):
+        source = UPDATER.read_text()
+        body = source[source.index('install_package()\n{'):source.index('confirm_pending()')]
+        backup = body.index('backup_running_boot\n')
+        park = body.index('"$BOOTCTL" stage-backup')
+        write = body.index('dd if="$STAGING/boot.img" of="$write_device"')
+        activate = body.index('"$BOOTCTL" activate "$target"')
+        self.assertLess(backup, park)
+        self.assertLess(park, write)
+        self.assertLess(write, activate)
+        # Only the fixed-a store is parked, and a failed write restores the backup.
+        self.assertIn('[ "$store_mode" = fixed-a ]', body[park - 300:park])
+        self.assertEqual(body.count('restore_backup_on_write_failure'), 2)
+        self.assertIn('die boot_control_stage_backup', body)
+
     def test_init_restores_before_committed_activation_and_reboots_once(self):
         init = (TOOLS / 'initramfs/libreecho-init').read_text()
         body = init[init.index('activate_feature_transaction()\n{'):]

@@ -414,6 +414,7 @@ boot.img" ] || die package_member_contract
 
     $BB rm -f "$STAGING/manifest" "$STAGING/manifest.sig" "$STAGING/boot.img" \
         "$STAGING/boot-write.log" "$STAGING/bootctl.status" "$STAGING/bootctl.activate" \
+        "$STAGING/bootctl.stage-backup" \
         "$TRANSACTION_BCB_FILE" 2>/dev/null
     $BB mkdir -p "$STAGING" || die staging_create_failed
     $BB tar -xf "$package" -C "$STAGING" manifest manifest.sig boot.img \
@@ -465,10 +466,16 @@ bootctl_status()
     case "$store_mode" in
         ''|slotted) ;;
         fixed-a)
-            # Issue #231: the pinned chain's LK always loads boot_a; the BCB
-            # selects only the reported suffix and the tries accounting. The
-            # candidate must therefore replace boot_a, and the running image is
-            # kept in boot_b as the copy the boot path restores after a rollback.
+            # Issue #231: the pinned chain's LK loads boot_a for slot a, so
+            # the candidate must replace boot_a, and the running image is
+            # kept in boot_b as the copy the boot path restores after a
+            # rollback.
+            # Issue #441: some pinned bootloaders also honour slot b and load
+            # boot_b for it, so the BCB cannot be used to "select" the new
+            # image through the inactive slot.  Slot a is the only slot that
+            # loads boot_a on every bootloader, so a fixed-a update always
+            # targets slot a and slot b stays the confirmed rollback.
+            target=a
             target_device_for_slot b
             backup_device=$target_device
             target_device_for_slot a
@@ -499,6 +506,21 @@ backup_running_boot()
     backup_sha=$($BB dd if="$backup_device" bs=4096 count=4096 2>/dev/null |
         $BB sha256sum | $BB awk '{print $1}')
     [ "$backup_sha" = "$running_sha" ] || die boot_backup_hash
+}
+
+# Best effort, fixed-a only: a failed or unverified candidate write has left
+# boot_a in an unknown state, so put the verified backup back before giving up.
+# The BCB already points at the confirmed slot b (stage-backup), so the device
+# stays bootable either way.
+restore_backup_on_write_failure()
+{
+    [ -n "$backup_device" ] && [ -n "${running_sha:-}" ] || return 0
+    restore_sha=$($BB dd if="$backup_device" bs=4096 count=4096 2>/dev/null |
+        $BB sha256sum | $BB awk '{print $1}')
+    [ "$restore_sha" = "$running_sha" ] || return 0
+    $BB dd if="$backup_device" of="$write_device" bs=4096 count=4096 \
+        conv=fsync 2>/dev/null || :
+    return 0
 }
 
 feature_file_sha256()
@@ -648,12 +670,20 @@ install_package()
 
     state_write writing 30 "$target"
     backup_running_boot
+    if [ "$store_mode" = fixed-a ]; then
+        # Issue #441: park the BCB on the confirmed slot b, whose image is the
+        # verified backup just written, before boot_a is overwritten.
+        "$BOOTCTL" stage-backup > "$STAGING/bootctl.stage-backup" ||
+            die boot_control_stage_backup
+    fi
     $BB dd if="$STAGING/boot.img" of="$write_device" bs=4096 \
-        conv=fsync 2>"$STAGING/boot-write.log" || die boot_write
+        conv=fsync 2>"$STAGING/boot-write.log" ||
+        { restore_backup_on_write_failure; die boot_write; }
     state_write verifying-write 75 "$target"
     written=$($BB dd if="$write_device" bs=4096 count=4096 2>/dev/null |
         $BB sha256sum | $BB awk '{print $1}')
-    [ "$written" = "$boot_sha" ] || die boot_write_hash
+    [ "$written" = "$boot_sha" ] ||
+        { restore_backup_on_write_failure; die boot_write_hash; }
 
     if [ "$OTA_FORMAT" = v3 ]; then
         {
