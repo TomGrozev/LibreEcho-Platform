@@ -824,11 +824,13 @@ static struct speaker_profile speaker_profile = {
 static int chain_output_latency_us(const struct speaker_profile *profile)
 {
 #ifdef LIBREECHO_TARGET_LIDAR
-	/* The Lidar chain (lidar_dsp.h, IIR only, no lookahead) adds no
-	 * buffering, but the amplifier/BQ delay has not been measured yet; -1
-	 * keeps Sendspin timing uncalibrated. */
+	/* Lidar has no electrical reference lane, so this was measured
+	 * acoustically with its own mic array (eight clicks, one run, 2026-12-13):
+	 * 6.864-6.895 ms from the source frame to the mic onset, less the
+	 * ADC3101's 17/fS decimation delay (1.06 ms at 16 kHz) and an estimated
+	 * 0.1 ms of air between driver and mics. */
 	if (profile->lidar_chain)
-		return -1;
+		return 5700;
 #endif
 	return profile->biscuit_chain ? BISCUIT_OUTPUT_LATENCY_US
 				      : RADAR_PUFFIN_OUTPUT_LATENCY_US;

@@ -85,7 +85,7 @@ def check_lidar_chain(text: str) -> None:
         "card = (unsigned int)speaker_profile.playback_card;",
         "config.rate = speaker_profile.playback_rate;",
         "static int lidar_hold_output_pcm(",
-        "if (profile->lidar_chain)\n\t\treturn -1;",
+        "if (profile->lidar_chain)\n\t\treturn 5700;",
     ):
         if fragment not in text:
             raise SystemExit(f"missing Lidar audio contract: {fragment}")
