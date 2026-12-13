@@ -185,6 +185,18 @@ for daemon in ('libreecho-audio-engine','libreecho-ttsd','libreecho-waked','libr
         return fixture
 
     def test_health_worker_cannot_move_pending_during_generation_verification(self):
+        self.foreground_rollback_race('boot-validating')
+
+    def test_foreground_rollback_publishes_restarting_status(self):
+        self.foreground_rollback_race('restarting')
+
+    def test_foreground_rollback_publishes_reboot_pending_status(self):
+        self.foreground_rollback_race('reboot-pending')
+
+    def test_foreground_rollback_respects_publication_lock(self):
+        self.foreground_rollback_race('boot-validating', locked=True)
+
+    def foreground_rollback_race(self, state, locked=False):
         import time
         self.prepared()
         self.cmdline.write_text('androidboot.slot_suffix=_a\n')
@@ -213,8 +225,16 @@ for daemon in ('libreecho-audio-engine','libreecho-ttsd','libreecho-waked','libr
         body = body.replace('/usr/local/sbin/libreecho-feature-transaction', str(TRANSACTION))
         body = body.replace('/data/libreecho/update', str(self.control))
         foreground = self.root / 'foreground-init'
-        foreground.write_text('BB=/bin/busybox\nrunning_slot_id() { echo a; }\n'
-                              'restore_committed_boot_store() { :; }\n' + body + '\nactivate_feature_transaction\n')
+        # Include the real worker's terminal-only entry, not a publisher stub.
+        fixture.shim.write_text(fixture.shim.read_text().replace(str(fixture.update), str(self.control)))
+        worker_body_text = fixture._redirected_worker().replace(str(fixture.update), str(self.control))
+        detail = 'detail=health-confirm-failed:web-status\n' if state == 'restarting' else ''
+        original_state = f'schema=1\nstate={state}\nprogress=0\n{detail}'
+        (self.control / 'state').write_text(original_state)
+        (self.control / 'check-status').write_text('schema=1\nstatus=reboot-pending\nlatest_version=0.14.0\n')
+        foreground.write_text(f'BB="{fixture.shim}"\nIMAGE_PROFILE=ota\nrunning_slot_id() {{ echo a; }}\n'
+                              'log() { :; }\nrestore_committed_boot_store() { :; }\n'
+                              + worker_body_text + '\n' + body + '\nactivate_feature_transaction\n')
         process = subprocess.Popen(['/bin/busybox', 'sh', str(foreground)],
                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
@@ -230,6 +250,9 @@ for daemon in ('libreecho-audio-engine','libreecho-ttsd','libreecho-waked','libr
             self.assertEqual((self.control / 'pending').read_bytes(), pending)
             self.assertFalse((self.control / 'rolled-back').exists())
             self.assertTrue((self.generations / 'test-target.pin').exists())
+            self.assertEqual((self.control / 'state').read_text(), original_state)
+            if locked:
+                (fixture.root / 'run/libreecho/fetch.lock').mkdir()
         finally:
             resume.touch()
             out, err = process.communicate(timeout=20)
@@ -240,6 +263,32 @@ for daemon in ('libreecho-audio-engine','libreecho-ttsd','libreecho-waked','libr
         self.assertEqual((self.control / 'current').read_text(), 'prior\n')
         self.assertFalse((self.control / 'pending').exists())
         self.assertIn('transaction_id=test-target', (self.control / 'rolled-back').read_text())
+        if locked:
+            self.assertEqual((self.control / 'state').read_text(), original_state)
+            self.assertIn('status=reboot-pending\n', (self.control / 'check-status').read_text())
+            self.assertFalse(fixture.publishes.exists())
+            (fixture.root / 'run/libreecho/fetch.lock').rmdir()
+            # The normal worker can retry once the concurrent writer releases.
+            retry = subprocess.run(['/bin/busybox', 'sh', str(fixture.harness)],
+                                   env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertIn('state=rolled-back\n', (self.control / 'state').read_text())
+        self.assertIn('status=update-held-after-rollback\n', (self.control / 'check-status').read_text())
+        status_tool = self.root / 'update-status'
+        status_source = (TOOLS / 'initramfs/libreecho-update').read_text().replace(
+            'DATA_ROOT=/data', 'DATA_ROOT=' + str(self.data.parent)).replace(
+            'BOOTCTL=/usr/local/sbin/libreecho-bootctl', 'BOOTCTL=' + self.env['BOOTCTL'])
+        # The sandbox data tree is already mounted; never probe host partitions.
+        status_tool.write_text(status_source.replace('case "${1:-}" in',
+                              'require_userdata() { :; }\ncase "${1:-}" in'))
+        status = subprocess.run(['/bin/busybox', 'sh', str(status_tool), 'status'],
+                                env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn('state=rolled-back\n', status.stdout)
+        publications = fixture.publishes.read_text().splitlines()
+        self.assertEqual(publications, ['state locks: install fetch', 'check-status locks: install fetch'])
+        self.assertFalse((self.control / 'install.lock').exists())
+        self.assertFalse((fixture.root / 'run/libreecho/fetch.lock').exists())
 
     def test_health_worker_v3_rollback_validates_binding_and_retires_pin(self):
         self.prepared()
