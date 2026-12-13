@@ -136,10 +136,18 @@ partitions untouched.
 The `rolled-back` history record is correlation and history, not cleanup
 authorization; the record is unsigned, lives in userdata, and any writer can
 replace it. The gate that does authorize a resumed removal is the packaged
-helper's read-only `rollback-evidence` proof -- the signed staged manifest, the
-durable prepared journal, the BCB the bootloader fell back from, and the
-untouched feature state -- which must name the same transaction and slot this
-boot decided with. The record is still shape-checked first: the recovery helper
+helper's read-only `rollback-evidence` proof. For v3, the installer retains
+`staging/manifest` and its signature after generation rollback; the failed
+generation itself can already have been collected. Under `generation.lock`,
+the packaged helper verifies that signature with the target manifest validator,
+binds the complete bounded history (transaction, version, channel and manifest
+digest) to it, requires a confirmed running fallback slot, and refuses any live
+pending/feature-commit record or staging symlink/special file. The worker keeps
+the existing fetch-then-install locks through proof, cleanup and publication.
+Legacy helper proof instead uses the signed staged manifest, durable prepared
+journal, fallback BCB and untouched feature state. Either proof must name the
+same transaction and slot this boot decided with. The record is still
+shape-checked first: the recovery helper
 refuses to read one that is not a bounded regular non-symlink, and the boot
 worker applies the same test -- a regular file, not a symlink, at most 8192
 bytes -- before it reads a slot or a transaction id out of that record, and

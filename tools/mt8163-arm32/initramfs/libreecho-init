@@ -2874,8 +2874,11 @@ ota_health_confirm_worker()
 
     # The only authorization this worker accepts for removing a surviving live
     # record or the staged tree is the packaged helper's read-only rollback
-    # evidence: the signed staged manifest, the durable prepared journal, the
-    # BCB the bootloader fell back from, and the untouched feature state.  The
+    # evidence. For v3 this binds the complete history to the signed retained
+    # staged manifest and confirmed fallback BCB, with no live records, under
+    # generation.lock; the failed generation may already have been collected.
+    # Legacy helpers instead prove their durable prepared journal and untouched
+    # feature state. The
     # `rolled-back` record is inert history -- unsigned, in userdata, and
     # replaceable by any writer -- so its shape and selected fields are never
     # treated as authorization, and the evidence must name the same transaction
